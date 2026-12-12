@@ -45,6 +45,15 @@ export const KNOWLEDGE_LIMIT_DEFAULTS: KnowledgeLimits = {
   maxChunks: 300,
 };
 
+/**
+ * 取り込みの解析を動かす子プロセスのヒープの上限（MiB）。環境変数にはしない。
+ *
+ * 添付（既定 256MiB）より大きくするのは、取り込みは 20MiB までの文書を受けるため。
+ * 2026-12-06 の実測で、普通の HTML は 5MiB なら 256MiB に収まるが、10MiB は 256MiB で、
+ * 20MiB は 512MiB で足りず、1024MiB で読めた。同時に動く解析は 1 プロセスあたり 2 件まで。
+ */
+export const KNOWLEDGE_PARSE_HEAP_MB = 1024;
+
 /** `ATTACHMENT_*` と同じ読み取り。未設定・空文字・0 以下は既定へ落とす（env の書き間違いで上限を外さない）。 */
 function intEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];

@@ -1,4 +1,5 @@
 import readXlsxFile from 'read-excel-file/node';
+import { readZipParts } from './zipGuard.js';
 
 /**
  * xlsx から表の文字を取り出す（read-excel-file 9.3.10・MIT）。
@@ -75,7 +76,128 @@ function cellToText(value: unknown): string {
   return String(value);
 }
 
+/** シートの範囲の上限（Excel の行数・列数の上限と、行×列の合計）。 */
+export const MAX_SHEET_ROWS = 1048576;
+export const MAX_SHEET_COLUMNS = 16384;
+/**
+ * 全シートの「最大の行番号 × 最大の列番号」の合計の上限。
+ *
+ * read-excel-file は `<row r>`・`<c r>` の番地の最大値まで空のセルを埋めた密な表を作る
+ * （`<dimension>` は見ない）。番地を遠くに置くと、数 KB の xlsx でも行×列に比例したメモリと時間を使う
+ * （実測：行×列 400 万で +93MiB）。200 万なら数十 MiB に収まり、普通の表（例 5 万行 × 40 列）は通る。
+ */
+export const MAX_SHEET_CELLS = 2_000_000;
+
+export class SheetTooLargeError extends Error {
+  constructor() {
+    super('sheet range too large');
+    this.name = 'SheetTooLargeError';
+  }
+}
+
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+/** 属性値の実体参照を戻す（解析器 saxen が属性値に対して行うのと同じ範囲）。 */
+function decodeXmlEntities(value: string): string {
+  if (!value.includes('&')) {
+    return value;
+  }
+  return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, ref: string) => {
+    if (ref[0] === '#') {
+      const code = ref[1] === 'x' || ref[1] === 'X' ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    }
+    return XML_ENTITIES[ref] ?? whole;
+  });
+}
+
+/**
+ * セルの番地を行と列へ（read-excel-file の parseCellAddress と同じ規則：数字が出るまでの文字を
+ * 26 進の列として数える）。番地にならなければ undefined。
+ */
+function parseCellAddress(address: string): { row: number; column: number } | undefined {
+  let column = 0;
+  for (let i = 0; i < address.length; i++) {
+    const code = address.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      const row = Number(address.slice(i));
+      return Number.isNaN(row) ? undefined : { row, column };
+    }
+    column = column * 26 + (code - 64);
+    if (column > MAX_SHEET_COLUMNS) {
+      // これ以上は数えなくても上限超え（巨大な数を作らない）。
+      return { row: 0, column };
+    }
+  }
+  return undefined;
+}
+
+/** 開始タグの名前（接頭辞を外したもの）と、属性を読み始める位置。 */
+const OPEN_TAG = /<(?:[A-Za-z_][\w.-]*:)?(row|c)(?=[\s/>])/g;
+/** 属性 1 つ（接頭辞つきの名前も拾う）。引用符の中の `>` で止まらないよう値は引用符で区切る。 */
+const ATTRIBUTE = /\s*([A-Za-z_][\w.:-]*)\s*=\s*("[^"]*"|'[^']*')/y;
+
+/** 1 つの XML の中の、行番号と列番号の最大値。 */
+function sheetExtent(xml: string): { rows: number; columns: number } {
+  let rows = 0;
+  let columns = 0;
+  OPEN_TAG.lastIndex = 0;
+  for (let open = OPEN_TAG.exec(xml); open !== null; open = OPEN_TAG.exec(xml)) {
+    const isRow = open[1] === 'row';
+    ATTRIBUTE.lastIndex = OPEN_TAG.lastIndex;
+    let end = OPEN_TAG.lastIndex;
+    for (let attr = ATTRIBUTE.exec(xml); attr !== null; attr = ATTRIBUTE.exec(xml)) {
+      end = ATTRIBUTE.lastIndex;
+      const name = attr[1] ?? '';
+      if (name !== 'r' && !name.endsWith(':r')) {
+        continue;
+      }
+      const value = decodeXmlEntities((attr[2] ?? '').slice(1, -1));
+      if (isRow) {
+        const row = Number(value);
+        if (Number.isFinite(row)) {
+          rows = Math.max(rows, row);
+        }
+      } else {
+        const cell = parseCellAddress(value);
+        if (cell) {
+          rows = Math.max(rows, cell.row);
+          columns = Math.max(columns, cell.column);
+        }
+      }
+    }
+    // 次のタグは属性の終わりから探す（属性値の中の `<` は XML では書けない）。
+    // 粘着の正規表現は当たらなかったときに lastIndex を 0 へ戻すので、最後に当たった位置を使う。
+    OPEN_TAG.lastIndex = end;
+  }
+  return { rows, columns };
+}
+
+/**
+ * 解析の前に、シートの番地の範囲が上限を超えないかを見る（超えたら true）。
+ *
+ * シートの置き場所は workbook の rels で決まり `xl/worksheets/` とは限らないので、xlsx の中の XML を
+ * すべて走査する（シートでない XML に `<c r>` があっても、多めに数えるだけで安全側）。
+ */
+export function exceedsSheetBounds(bytes: Uint8Array): boolean {
+  let cells = 0;
+  for (const part of readZipParts(bytes, (name) => /\.xml$/i.test(name))) {
+    const { rows, columns } = sheetExtent(part.data.toString('latin1'));
+    if (rows > MAX_SHEET_ROWS || columns > MAX_SHEET_COLUMNS) {
+      return true;
+    }
+    cells += rows * columns;
+    if (cells > MAX_SHEET_CELLS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function extractXlsxText(bytes: Uint8Array, options: XlsxExtractOptions): Promise<string> {
+  if (exceedsSheetBounds(bytes)) {
+    throw new SheetTooLargeError();
+  }
   // 9.x は1回の呼び出しで全シート（名前＋行）を返す。zip の展開も1回で済む。
   const sheets = await readXlsxFile(Buffer.from(bytes));
 

@@ -151,6 +151,7 @@ export class ArticleSelector {
           },
         ],
         requestId,
+        useCase: 'law_rag',
       });
     } catch {
       // LLM 失敗時は全件で続行（移植元と同じ・選別はあくまで絞り込み補助）。

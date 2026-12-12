@@ -65,6 +65,14 @@ export class TeamUserRepository {
     return this.prisma.teamUser.count({ where: { teamId, isAdmin: true } });
   }
 
+  /**
+   * ユーザーが管理者であるチームの数（全チーム横断）。realm 全体の TeamAdmin グループを外してよいか
+   * （どのチームでも管理者でなくなったか）の判定に使う。
+   */
+  async countAdminTeamsByUser(userId: string): Promise<number> {
+    return this.prisma.teamUser.count({ where: { userId, isAdmin: true } });
+  }
+
   /** メンバーシップ部分更新（管理者フラグ＋更新時刻）。不在時は Prisma が P2025 を投げる。 */
   async updateIsAdmin(teamId: string, userId: string, isAdmin: boolean): Promise<TeamUserRecord> {
     return this.prisma.teamUser.update({

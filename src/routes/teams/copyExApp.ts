@@ -5,6 +5,7 @@ import { parseBody, requirePathParam } from '../../lib/http/validation.js';
 import { toExApp } from '../../lib/serialize/team.js';
 import { assertTeamAdminOrSystemAdmin } from '../../middleware/authz.js';
 import type { TeamsDeps } from './deps.js';
+import { assertRegistrableEndpoint } from './endpointCheck.js';
 import { copyExAppSchema } from './schemas.js';
 
 // MIT 移植。チーム管理者 or システム管理者。複製元の endpoint と apiKey を引き継ぎ、
@@ -29,6 +30,9 @@ export function createCopyExAppHandler(deps: TeamsDeps): RequestHandler {
     if (!sourceApp.copyable) {
       throw forbidden('このAIアプリはコピーできません。');
     }
+
+    // 複製元の宛先も、今の設定で呼び出せるものに限る（設定を絞った後の複製で抜けないように）。
+    assertRegistrableEndpoint(sourceApp.endpoint, deps.endpointPolicy);
 
     const apiKeyValue = await deps.apiKeys.getApiKey(teamId, exAppId);
     if (!apiKeyValue) {

@@ -1,5 +1,5 @@
 import type { AuthContext } from '../lib/auth/context.js';
-import { SYSTEM_ADMIN_GROUP, TEAM_ADMIN_GROUP } from '../lib/auth/groups.js';
+import { SYSTEM_ADMIN_GROUP } from '../lib/auth/groups.js';
 import { forbidden } from '../lib/http/errors.js';
 
 /**
@@ -7,7 +7,12 @@ import { forbidden } from '../lib/http/errors.js';
  * 上流のハンドラ冒頭ガード呼び出しパターンを保全（Router 前置ミドルウェアにしない）。
  *
  * 層1＝SystemAdmin（cognito:groups のみ、DB 不要）。
- * 層2＝当該チーム TeamAdmin（claim TeamAdminGroup AND DB team_users.is_admin の AND）OR 層1。
+ * 層2＝当該チームの管理者（DB team_users.is_admin）OR 層1。
+ *
+ * 層2 は realm 全体の TeamAdmin グループ（claim）を見ない。TeamAdmin は全チームで 1 つのグループなので、
+ * あるチームの管理者がメンバーの追加・削除・降格で付け外しできてしまい、別チームでの管理権限に
+ * 波及するため。チームごとの管理権限は、チームごとの行である is_admin だけで決める。
+ * TeamAdmin グループは、画面のメニュー表示などに使う「どこかのチームの管理者である」という目印として残る。
  */
 
 /** team_users 参照 IF（findTeamUserById(teamId,userId)→{isAdmin} 相当）。実装は repository。 */
@@ -27,11 +32,9 @@ export async function assertTeamAdminOrSystemAdmin(
   if (auth.groups.includes(SYSTEM_ADMIN_GROUP)) {
     return;
   }
-  if (auth.groups.includes(TEAM_ADMIN_GROUP)) {
-    const membership = await lookup(teamId, auth.userId);
-    if (membership?.isAdmin === true) {
-      return;
-    }
+  const membership = await lookup(teamId, auth.userId);
+  if (membership?.isAdmin === true) {
+    return;
   }
   throw forbidden('team administrator role is required');
 }

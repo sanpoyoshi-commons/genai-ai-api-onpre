@@ -1,9 +1,5 @@
-import { extractDocxText } from './docxText.js';
-import { extractHtmlText } from './htmlText.js';
-import { extractPdfText, PdfTimeoutError } from './pdfText.js';
+import { DEFAULT_PARSE_HEAP_MB, type IsolatedParseOutcome, runIsolatedParse } from './isolatedParse.js';
 import { decodeText } from './textDecode.js';
-import { extractXlsxText } from './xlsxText.js';
-import { checkZip } from './zipGuard.js';
 
 /**
  * バイト列から本文を取り出す層（形式の判定・zip の検査・時間切れを含む）。
@@ -11,6 +7,9 @@ import { checkZip } from './zipGuard.js';
  * チャットの添付（`index.ts`。base64 で届き、文脈長に合わせた小さな上限で読む）と、ナレッジ集の投入
  * （`../knowledge/`。オブジェクトストレージから読み、もっと大きな上限で読む）の両方がここを使う。
  * 上限（ページ数・文字数・打ち切り時間）は呼び出し側が渡す＝経路ごとに別の環境変数で持てる。
+ *
+ * PDF・HTML・docx・xlsx は子プロセスで解析する（期限・メモリの上限・同時実行数＝`isolatedParse.ts`）。
+ * text は線形の処理（Node の TextDecoder）なので、このプロセスで読む。
  *
  * どの抽出器で読んだかを名前と版で返す。版はナレッジ集の抽出テキストに記録し、抽出器を良くしたときに
  * 「どの文書を作り直すか」を選べるようにする。
@@ -81,12 +80,17 @@ export interface TextExtractLimits {
   maxPages: number;
   /** 文字数の上限（PDF・xlsx は上限に達したところで読むのをやめる）。 */
   maxChars: number;
-  /** 1 件あたりの打ち切り時間（ms）。 */
+  /** 1 件あたりの打ち切り時間（ms）。空きを待つ時間も含む。 */
   parseTimeoutMs: number;
+  /** 解析する子プロセスのヒープの上限（MiB）。省略時は `DEFAULT_PARSE_HEAP_MB`。 */
+  maxHeapMb?: number;
 }
 
 export interface TextExtractDeps {
-  /** 時計。既定は Date.now。テストが時間切れを決定的に起こすための seam。 */
+  /**
+   * 時計。既定は Date.now。テストが時間切れを決定的に起こすための seam。
+   * 期限の判定（子プロセスを起こす前）に使う。子プロセスの中の時計は差し替えない。
+   */
   now?: () => number;
 }
 
@@ -147,12 +151,31 @@ export interface TextExtraction {
   extractor?: ExtractorInfo;
 }
 
+/** 解析できなかった理由から、結果の `status` と `note` を決める。 */
+function failureOf(reason: Extract<IsolatedParseOutcome, { ok: false }>['reason']): { status: string; note: string } {
+  switch (reason) {
+    case 'zip_too_large':
+    case 'pdf_too_large':
+      return { status: 'too_large', note: '展開すると大きすぎるため解析しませんでした。' };
+    case 'sheet_too_large':
+      return { status: 'too_large', note: '表の範囲が大きすぎるため解析しませんでした。' };
+    case 'memory':
+      return { status: 'too_large', note: '解析に使うメモリが上限を超えたため打ち切りました。' };
+    case 'zip_unreadable':
+      return { status: 'error', note: 'ファイルの形が壊れているため読み取れませんでした。' };
+    case 'timeout':
+      return { status: 'timeout', note: '解析に時間がかかりすぎたため打ち切りました。' };
+    default:
+      return { status: 'error', note: '壊れているか、パスワードが掛かっているため読み取れませんでした。' };
+  }
+}
+
 /**
  * バイト列から本文を取り出す。区分は呼び出し側が `detectKind` で決めてから渡す
  * （呼び出し側は区分ごとに別の扱い＝画像を渡す／断る、を先に決める必要があるため）。
  *
  * 失敗は例外にせず `status` 付きの結果に変える（呼び出し側が注記や取り込み失敗として扱う）。
- * docx・xlsx は zip なので、解析へ渡す前に宣言された展開後サイズとエントリ数で弾く（zip 爆弾）。
+ * docx・xlsx は zip なので、解析へ渡す前に実際に展開して大きさとエントリ数で弾く（zip 爆弾。子プロセスの中で行う）。
  */
 export async function extractTextFromBytes(
   bytes: Uint8Array,
@@ -162,63 +185,25 @@ export async function extractTextFromBytes(
 ): Promise<TextExtraction> {
   const extractor = EXTRACTORS[kind];
 
-  if (kind === 'docx' || kind === 'xlsx') {
-    const verdict = checkZip(bytes);
-    if (!verdict.ok) {
-      return verdict.reason === 'too_large'
-        ? {
-            text: '',
-            status: 'too_large',
-            note: '展開すると大きすぎるため解析しませんでした。',
-            extractor,
-          }
-        : {
-            text: '',
-            status: 'error',
-            note: 'ファイルの形が壊れているため読み取れませんでした。',
-            extractor,
-          };
-    }
-  }
-
   let result: TextExtraction;
-  try {
-    if (kind === 'pdf') {
-      const pdf = await extractPdfText(bytes, {
-        maxPages: limits.maxPages,
-        maxChars: limits.maxChars,
-        timeoutMs: limits.parseTimeoutMs,
-        now: deps.now,
-      });
-      result = {
-        text: pdf.text,
-        pages: pdf.pages,
-        extractedPages: pdf.extractedPages,
-        truncated: pdf.truncated,
-        extractor,
-      };
-    } else if (kind === 'html') {
-      result = { text: extractHtmlText(bytes), extractor };
-    } else if (kind === 'docx') {
-      result = { text: await extractDocxText(bytes), extractor };
-    } else if (kind === 'xlsx') {
-      result = { text: await extractXlsxText(bytes, { maxChars: limits.maxChars }), extractor };
-    } else {
-      result = { text: decodeText(bytes), extractor };
+  if (kind === 'text') {
+    result = { text: decodeText(bytes), extractor };
+  } else {
+    const outcome = await runIsolatedParse(kind, bytes, {
+      maxPages: limits.maxPages,
+      maxChars: limits.maxChars,
+      timeoutMs: limits.parseTimeoutMs,
+      maxHeapMb: limits.maxHeapMb ?? DEFAULT_PARSE_HEAP_MB,
+      now: deps.now,
+    });
+    if (!outcome.ok) {
+      return { text: '', ...failureOf(outcome.reason), extractor };
     }
-  } catch (err) {
-    if (err instanceof PdfTimeoutError) {
-      return {
-        text: '',
-        status: 'timeout',
-        note: '解析に時間がかかりすぎたため打ち切りました。',
-        extractor,
-      };
-    }
-    return {
-      text: '',
-      status: 'error',
-      note: '壊れているか、パスワードが掛かっているため読み取れませんでした。',
+    result = {
+      text: outcome.text,
+      pages: outcome.pages,
+      extractedPages: outcome.extractedPages,
+      truncated: outcome.truncated,
       extractor,
     };
   }

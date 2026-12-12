@@ -46,22 +46,22 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): LLMAdapter {
     async chat(input: ChatInput): Promise<ChatOutput> {
       try {
         const res = await client.send(new ConverseCommand(toConverseInput(input, config)), {
-          abortSignal: AbortSignal.timeout(input.timeoutMs ?? config.timeoutMs),
+          abortSignal: requestSignal(input, config),
         });
         return mapConverseOutput(res);
       } catch (err) {
-        throw toLLMError(err, backend, input.requestId);
+        throw toLLMError(err, backend, input.requestId, input.signal);
       }
     },
     async *chatStream(input: ChatInput): AsyncIterable<ChatChunk> {
       let stream: ConverseStreamCommandOutput['stream'];
       try {
         const res = await client.send(new ConverseStreamCommand(toConverseInput(input, config)), {
-          abortSignal: AbortSignal.timeout(input.timeoutMs ?? config.timeoutMs),
+          abortSignal: requestSignal(input, config),
         });
         stream = res.stream;
       } catch (err) {
-        throw toLLMError(err, backend, input.requestId);
+        throw toLLMError(err, backend, input.requestId, input.signal);
       }
       if (!stream) {
         return;
@@ -80,10 +80,23 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): LLMAdapter {
           }
         }
       } catch (err) {
-        throw toLLMError(err, backend, input.requestId);
+        throw toLLMError(err, backend, input.requestId, input.signal);
+      }
+      // 中断で読み出しが例外なしに終わった場合も、正常な終わりと取り違えない。
+      if (input.signal?.aborted) {
+        throw toLLMError(input.signal.reason, backend, input.requestId, input.signal);
       }
     },
   };
+}
+
+/**
+ * 送信に付ける AbortSignal。タイムアウトと呼び出し側の中断（利用者の切断等）のどちらでも止める。
+ * どちらで止まったかは toLLMError が input.signal を見て分ける。
+ */
+function requestSignal(input: ChatInput, config: BedrockAdapterConfig): AbortSignal {
+  const timeout = AbortSignal.timeout(input.timeoutMs ?? config.timeoutMs);
+  return input.signal ? AbortSignal.any([timeout, input.signal]) : timeout;
 }
 
 /** ChatInput → ConverseCommand/ConverseStreamCommand の共通入力。 */
@@ -191,9 +204,13 @@ function mapStopReason(reason: string | undefined): StopReason {
 }
 
 /** Bedrock サービス例外を LLMError へ正規化。例外名・HTTP ステータスで分類。 */
-function toLLMError(err: unknown, backend: string, requestId?: string): LLMError {
+function toLLMError(err: unknown, backend: string, requestId?: string, signal?: AbortSignal): LLMError {
   if (err instanceof LLMError) {
     return err;
+  }
+  // 呼び出し側の中断はタイムアウトより先に見る（どちらも AbortError として届きうる）。
+  if (signal?.aborted) {
+    return new LLMError({ code: 'ABORTED', backend, message: '呼び出し側が要求を中断しました', cause: err, requestId });
   }
   const name = err instanceof Error ? err.name : '';
   // AbortSignal.timeout 発火は TimeoutError（環境により AbortError）。

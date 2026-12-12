@@ -23,6 +23,7 @@ import {
   ERR_NO_MATCH,
   ERR_NO_VERSION_AT_ASOF,
   LawReportPipeline,
+  MENTIONED_ARTICLES_MAX,
 } from '../../../src/lib/lawRag/lawReportPipeline.js';
 import {
   extractLawIdentifier,
@@ -775,4 +776,24 @@ test('ログ: 推定した法令名は当たったマスタの題名で出し、
   assert.deepEqual(logs[0]!.fields.estimatedLawNames, ['民法']);
   assert.equal(logs[0]!.fields.unmatchedEstimatedLawNameCount, 0);
   assert.ok(!JSON.stringify(logs).includes('秘密の語'));
+});
+
+test('問いの「第N条」は重複を除き、上限の数までしか全文取得へ渡さない', async () => {
+  const retriever = new FakeRetriever();
+  retriever.byContent = [makeArticle({ uniqueAnchor: 'Main_Article_1', content: '本文' })];
+  const anchorCalls: string[][] = [];
+  retriever.getFullArticles = async (_lawNums: string[], anchors: string[]) => {
+    anchorCalls.push(anchors);
+    return [];
+  };
+  const pipeline = makePipeline(retriever, '{"law_names":["民法"]}', '# T\n参照 [1]。');
+  // 同じ条を 2 回ずつ書き、全体では上限の倍の種類の条を挙げる。
+  const nums = Array.from({ length: MENTIONED_ARTICLES_MAX * 2 }, (_, i) => i + 1);
+  const question = `民法の${nums.map((n) => `第${n}条と第${n}条`).join('、')}について`;
+  await pipeline.generateReport(question, 'gemma', 'r');
+  assert.equal(anchorCalls.length, 1);
+  assert.deepEqual(
+    anchorCalls[0],
+    nums.slice(0, MENTIONED_ARTICLES_MAX).map((n) => `Main_Article_${n}`),
+  );
 });

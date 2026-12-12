@@ -1,4 +1,4 @@
-import { SYSTEM_ADMIN_GROUP, TEAM_ADMIN_GROUP, USER_GROUP } from '../auth/groups.js';
+import type { SYSTEM_ADMIN_GROUP, TEAM_ADMIN_GROUP, USER_GROUP } from '../auth/groups.js';
 
 /**
  * IdP（Keycloak）連携の seam（seam 注入＋実装は realm 構築後）。

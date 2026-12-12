@@ -17,13 +17,11 @@ function fakePrisma() {
   const k = (teamId: string, exAppId: string) => `${teamId}::${exAppId}`;
   const client = {
     exAppApiKey: {
-      // biome-ignore lint/suspicious/noExplicitAny: テスト用 fake のため型を緩める。
       async findUnique({ where, select }: any) {
         const row = rows.get(k(where.teamId_exAppId.teamId, where.teamId_exAppId.exAppId));
         if (!row) return null;
         return select ? { value: row.value, encIv: row.encIv } : row;
       },
-      // biome-ignore lint/suspicious/noExplicitAny: テスト用 fake のため型を緩める。
       async upsert({ where, create, update }: any) {
         const key = k(where.teamId_exAppId.teamId, where.teamId_exAppId.exAppId);
         const existing = rows.get(key);
@@ -34,7 +32,6 @@ function fakePrisma() {
         }
         return rows.get(key);
       },
-      // biome-ignore lint/suspicious/noExplicitAny: テスト用 fake のため型を緩める。
       async deleteMany({ where }: any) {
         const existed = rows.delete(k(where.teamId, where.exAppId));
         return { count: existed ? 1 : 0 };

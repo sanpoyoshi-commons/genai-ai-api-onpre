@@ -92,6 +92,38 @@ test('extractLawNameSpansFromQuery: 切り出した語の位置を返す', () =>
   ]);
 });
 
+test('extractLawNameSpansFromQuery: 漢字・カタカナの連なり全体を 1 語として切り出す', () => {
+  // 一致は連なりの先頭から始まり末尾で終わる。途中から始まる短い語は切り出さない。
+  assert.deepEqual(extractLawNamesFromQuery('民法と刑法、労働基準法施行規則は'), [
+    '労働基準法施行規則',
+  ]);
+  assert.deepEqual(extractLawNamesFromQuery('ガイドライン法律と業務方法書'), ['ガイドライン法律']);
+});
+
+/** 同じ処理を数回走らせ、最も短かった時間（ms）を返す（一時的な揺れを除くため）。 */
+function bestOf(run: () => void, times = 3): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < times; i += 1) {
+    const started = performance.now();
+    run();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
+}
+
+// 時間の閾値は CI の揺れで落ちないよう、手元の実測（2,000 字で 0.1 ms 未満）より大きく取る。
+// 長さの 2 乗の時間がかかる書き方へ戻ると、20,000 字で数百 ms かかるので落ちる。
+test('extractLawNameSpansFromQuery: 漢字で終わる 2,000 字の連なりでもすぐ終わる', () => {
+  const crafted = `${'法'.repeat(1999)}一`;
+  assert.deepEqual(extractLawNameSpansFromQuery(crafted), []);
+  assert.ok(bestOf(() => extractLawNameSpansFromQuery(crafted)) < 50);
+});
+
+test('extractLawNameSpansFromQuery: 連なりが 20,000 字でも長さに比例する時間で終わる', () => {
+  const crafted = `${'法'.repeat(19_999)}一`;
+  assert.ok(bestOf(() => extractLawNameSpansFromQuery(crafted)) < 100);
+});
+
 // ── expandLawNamesWithOrdinances ───────────────────────
 
 test('expandLawNamesWithOrdinances appends 施行令/施行規則 for 法/法律', () => {

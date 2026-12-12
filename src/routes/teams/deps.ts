@@ -1,4 +1,5 @@
 import type { ApiKeyStore } from '../../lib/apikey/apiKeyStore.js';
+import type { EndpointPolicy } from '../../lib/exapp/endpointSecurity.js';
 import type { IdpClient } from '../../lib/idp/idpClient.js';
 import type { ExAppRepository } from '../../repositories/exAppRepository.js';
 import type { InvokeHistoryRepository } from '../../repositories/invokeHistoryRepository.js';
@@ -15,4 +16,6 @@ export interface TeamsDeps {
   idp: IdpClient;
   /** apiKey 格納 seam（get/set/delete）。実装は docker secrets 後続。 */
   apiKeys: ApiKeyStore;
+  /** AI アプリの宛先の検査の設定（登録・更新・複製で、worker の呼び出しと同じ検査に通す）。 */
+  endpointPolicy: EndpointPolicy;
 }

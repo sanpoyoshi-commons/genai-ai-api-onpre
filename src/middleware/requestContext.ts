@@ -13,6 +13,8 @@ import { logger } from '../lib/logger.js';
 interface RequestStore {
   requestId: string;
   log: Logger;
+  /** 認証を通った利用者（requireAuth が入れる）。使用量の記録などに使う。 */
+  userId?: string;
 }
 
 const storage = new AsyncLocalStorage<RequestStore>();
@@ -35,4 +37,21 @@ export function currentRequestId(): string | undefined {
 
 export function getRequestLogger(): Logger {
   return storage.getStore()?.log ?? logger;
+}
+
+/** 認証を通った利用者を、この要求の文脈に記録する（requireAuth から呼ぶ）。 */
+export function setRequestUserId(userId: string): void {
+  const store = storage.getStore();
+  if (store) {
+    store.userId = userId;
+  }
+}
+
+export function currentUserId(): string | undefined {
+  return storage.getStore()?.userId;
+}
+
+/** 要求の文脈の中で fn を走らせる（テストや、要求の外で同じ文脈を作りたい時に使う）。 */
+export function runWithRequestContext<T>(context: { requestId: string; log?: Logger; userId?: string }, fn: () => T): T {
+  return storage.run({ requestId: context.requestId, log: context.log ?? logger, userId: context.userId }, fn);
 }

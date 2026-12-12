@@ -12,6 +12,7 @@ const writeSecret = (name: string, content: string) => {
   return p;
 };
 
+// biome-ignore lint/suspicious/noTemplateCurlyInString: テスト名で環境変数名の型（${name}_FILE）をそのまま示すため。
 test('readSecretEnv: ${name}_FILE があればファイル内容（trim）を優先', () => {
   const p = writeSecret('s1', '  file-secret\n');
   const env = { FOO: 'env-secret', FOO_FILE: p };

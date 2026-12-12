@@ -10,6 +10,7 @@ import {
   knowledgeObjectKey,
 } from '../../lib/knowledge/objectKey.js';
 import { ChunkLimitExceededError } from '../../lib/rag/ragService.js';
+import { isObjectTooLargeError } from '../../lib/storage/fileStorage.js';
 import { currentRequestId, getRequestLogger } from '../../middleware/requestContext.js';
 import type { DocumentSummary } from '../../repositories/ragRepository.js';
 import { deleteBronzeObjects } from './collections.js';
@@ -115,8 +116,16 @@ export function createIngestKnowledgeDocumentHandler(deps: RagDeps): RequestHand
         throw badRequest('このファイルはすでに取り込まれています。');
       }
       try {
-        bytes = await deps.storage.getObject(bucket, bronzeKey);
+        // 原本は署名付き URL で直に上がるので大きさの上限が無い。投入の上限（KNOWLEDGE_MAX_BYTES）を
+        // 超えるものは本体を読まずに断る。
+        bytes = await deps.storage.getObject(bucket, bronzeKey, deps.limits.maxBytes);
       } catch (err) {
+        if (isObjectTooLargeError(err)) {
+          // 上限を超えたら、ほかの上限と同じく文書を作らず原本も消す。
+          await deleteBronzeObjects(deps, [bronzeKey], 'ingest_rejected');
+          log.info({ event: 'ingest_rejected', reason: 'too_large' }, 'ingest rejected');
+          throw badRequest(`ファイルが大きすぎます（上限 ${deps.limits.maxBytes} バイト）。`);
+        }
         log.warn(
           {
             event: 'bronze_read_failed',

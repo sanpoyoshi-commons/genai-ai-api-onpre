@@ -1,6 +1,6 @@
 import { getPrisma } from '../lib/db.js';
 import type { Transcript } from '../types/genaiWeb.js';
-import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
+import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 
 /**
  * 文字起こしジョブ（transcription_jobs）への DB アクセス層（MIT）。

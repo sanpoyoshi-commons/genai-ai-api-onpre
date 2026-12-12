@@ -49,6 +49,7 @@ export async function generateAnswer(
     model: resolvedModel,
     messages: buildRagMessages(input.question, chunks),
     requestId: input.requestId ?? '',
+    useCase: 'rag',
   });
 
   return { answer, chunks };

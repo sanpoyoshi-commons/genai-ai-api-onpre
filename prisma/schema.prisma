@@ -331,3 +331,28 @@ model LawRagMeta {
 
   @@map("law_rag_meta")
 }
+
+// LLM の使用量（1 回の呼び出しにつき 1 行）。プロンプトと出力の本文は持たない。
+// status は succeeded / failed / blocked（予算・価格表で呼ばずに止めた）/ aborted（利用者の切断で止まった）。
+// estimated_cost_usd はローカルの経路では 0。cloud の予算の合計は created_at の索引で引く。
+// expire_at を過ぎた行は、デプロイ層の PostgreSQL の pg_cron のジョブが消す（expire_at の索引を使う）。
+model LlmUsage {
+  id               BigInt    @id @default(autoincrement())
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  userId           String?   @map("user_id")
+  useCase          String    @map("use_case")
+  backend          String
+  model            String
+  promptTokens     Int       @default(0) @map("prompt_tokens")
+  completionTokens Int       @default(0) @map("completion_tokens")
+  latencyMs        Int       @default(0) @map("latency_ms")
+  estimatedCostUsd Float     @default(0) @map("estimated_cost_usd") @db.DoublePrecision
+  status           String
+  requestId        String?   @map("request_id")
+  expireAt         DateTime? @map("expire_at") @db.Timestamptz(6)
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@index([expireAt])
+  @@map("llm_usage")
+}

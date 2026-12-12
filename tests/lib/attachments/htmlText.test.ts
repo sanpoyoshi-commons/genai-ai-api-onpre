@@ -104,3 +104,25 @@ test('pre が空でも空行を作らない', () => {
   assert.equal(extract('<p>前</p><pre></pre><p>後</p>'), '前\n後');
   assert.equal(extract('<p>前</p><pre>\n  \n</pre><p>後</p>'), '前\n後');
 });
+
+/** 1MiB の入力が 1 秒以内に終わること（長さの 2 乗の処理なら数十秒かかる大きさ）。 */
+const LINEAR_BUDGET_MS = 1000;
+const ONE_MIB = 1024 * 1024;
+
+test('目印の素と同じ記号を並べた本文でも、長さに比例した時間で終わる', () => {
+  // 3 バイトの記号を約 1MiB 並べる。目印を 1 文字ずつ伸ばして探すと、探す回数が長さに比例する。
+  const html = `<p>${MARKER_SEED}pre${'\u241f'.repeat(ONE_MIB / 3)}</p><pre>x</pre>`;
+  const started = performance.now();
+  const text = extract(html);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < LINEAR_BUDGET_MS, `${Math.round(elapsed)}ms かかった`);
+  assert.ok(text.endsWith('\nx'), '`<pre>` の中身が戻っていない');
+});
+
+test('<pre> の末尾の長い空白も、長さに比例した時間で落とす', () => {
+  const started = performance.now();
+  const text = extract(`<pre>a${' '.repeat(ONE_MIB)}b${' '.repeat(ONE_MIB)}</pre>`);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < LINEAR_BUDGET_MS, `${Math.round(elapsed)}ms かかった`);
+  assert.ok(text.startsWith('a') && text.endsWith('b'), '末尾の空白が残っているか、中身が欠けた');
+});

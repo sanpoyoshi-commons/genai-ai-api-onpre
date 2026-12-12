@@ -23,7 +23,7 @@ export interface AttachmentLimits {
   maxFiles: number;
   /** 1リクエスト（送る会話の全体）でモデルへ渡す**画像**の枚数の上限（web の maxImageFileCount と揃える）。 */
   maxImages: number;
-  /** 1件あたりの解析の打ち切り時間（ms）。 */
+  /** 1件あたりの解析の打ち切り時間（ms）。解析の空きを待つ時間を含む。過ぎたら解析の子プロセスを止める。 */
   parseTimeoutMs: number;
   /** 取り出し結果のメモ化の件数の上限（LRU）。 */
   cacheEntries: number;

@@ -18,7 +18,7 @@ function sseResponse(chunks: object[]): Response {
 }
 
 function makeFetch(opts: FetchOpts): typeof fetch {
-  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  return (async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const raw = init?.body;
     const body = typeof raw === 'string' ? (JSON.parse(raw) as Record<string, unknown>) : {};
     opts.capture?.(body);
@@ -197,4 +197,36 @@ test('画像があれば parts の配列にし、base64 を data URI で image_u
     { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJD' } },
     { type: 'text', text: '質問' },
   ]);
+});
+
+test('chat: 呼び出し側の中断は ABORTED（TIMEOUT と区別し、再試行しない）', async () => {
+  let seen: AbortSignal | undefined;
+  const hangingFetch = ((_url: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      seen = init?.signal ?? undefined;
+      seen?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    })) as typeof fetch;
+  const adapter = createOpenAICompatAdapter({
+    backend: 'ollama',
+    baseURL: 'http://ollama:11434/v1',
+    apiKey: 'ollama',
+    defaultModel: 'm',
+    timeoutMs: 30_000,
+    fetch: hangingFetch,
+  });
+  const controller = new AbortController();
+  const pending = adapter.chat({ model: 'm', messages: [{ role: 'user', content: 'x' }], signal: controller.signal });
+  await new Promise((r) => setImmediate(r));
+  controller.abort();
+  await assert.rejects(pending, (err: unknown) => {
+    assert.ok(err instanceof LLMError);
+    assert.equal(err.code, 'ABORTED');
+    assert.equal(err.retryable, false);
+    return true;
+  });
+  assert.equal(seen?.aborted, true, 'バックエンドへの fetch が止まっていない');
 });

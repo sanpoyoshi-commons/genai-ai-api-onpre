@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   type BedrockRuntimeClient,
-  ConverseCommand,
+  type ConverseCommand,
   ConverseStreamCommand,
 } from '@aws-sdk/client-bedrock-runtime';
 import { createBedrockAdapter } from '../../src/llm/adapters/bedrockAdapter.js';
@@ -154,5 +154,54 @@ test('chat: 未知例外は $metadata.httpStatusCode で分類（503→INTERNAL 
   await assert.rejects(
     () => adapterWith(client).chat({ model: 'm', messages: [] }),
     (e: unknown) => e instanceof LLMError && e.code === 'INTERNAL' && e.retryable === true,
+  );
+});
+
+test('chat: 呼び出し側の中断は ABORTED（送信の abortSignal にも伝わる）', async () => {
+  let seen: AbortSignal | undefined;
+  const client = {
+    send(_command: unknown, options?: { abortSignal?: AbortSignal }) {
+      seen = options?.abortSignal;
+      return new Promise((_resolve, reject) => {
+        seen?.addEventListener('abort', () => {
+          const err = new Error('Request aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    },
+  } as unknown as BedrockRuntimeClient;
+  const controller = new AbortController();
+  const pending = adapterWith(client).chat({ model: '', messages: [{ role: 'user', content: 'x' }], signal: controller.signal });
+  await new Promise((r) => setImmediate(r));
+  controller.abort();
+  await assert.rejects(pending, (err: unknown) => {
+    assert.ok(err instanceof LLMError);
+    assert.equal(err.code, 'ABORTED');
+    return true;
+  });
+  assert.equal(seen?.aborted, true);
+});
+
+test('chat: 中断の signal を渡しても、タイムアウトは従来どおり TIMEOUT', async () => {
+  const client = {
+    send(_command: unknown, options?: { abortSignal?: AbortSignal }) {
+      return new Promise((_resolve, reject) => {
+        options?.abortSignal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          reject(err);
+        });
+      });
+    },
+  } as unknown as BedrockRuntimeClient;
+  const adapter = createBedrockAdapter({ backend: 'bedrock', region: 'us-east-1', defaultModel: 'x', timeoutMs: 10, client });
+  await assert.rejects(
+    adapter.chat({ model: '', messages: [{ role: 'user', content: 'x' }], signal: new AbortController().signal }),
+    (err: unknown) => {
+      assert.ok(err instanceof LLMError);
+      assert.equal(err.code, 'TIMEOUT');
+      return true;
+    },
   );
 });

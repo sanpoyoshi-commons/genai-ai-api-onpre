@@ -4,6 +4,7 @@ import { parseBody, requirePathParam } from '../../lib/http/validation.js';
 import { toExApp } from '../../lib/serialize/team.js';
 import { assertTeamAdminOrSystemAdmin } from '../../middleware/authz.js';
 import type { TeamsDeps } from './deps.js';
+import { assertRegistrableEndpoint } from './endpointCheck.js';
 import { createExAppSchema } from './schemas.js';
 
 // チーム管理者 or システム管理者。レコード作成→apiKey 保存（seam）の
@@ -14,6 +15,7 @@ export function createCreateExAppHandler(deps: TeamsDeps): RequestHandler {
     await assertTeamAdminOrSystemAdmin(auth, teamId, (t, u) => deps.teamUsers.findMembership(t, u));
 
     const body = parseBody(createExAppSchema, req.body);
+    assertRegistrableEndpoint(body.endpoint, deps.endpointPolicy);
     const exApp = await deps.exApps.create({
       teamId,
       exAppName: body.exAppName,

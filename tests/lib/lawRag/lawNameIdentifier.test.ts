@@ -22,6 +22,37 @@ test('normalizeLawName: 題名が制定番号だけの旧法令は括弧内を�
   );
 });
 
+test('normalizeLawName: 府省の連名が長い法令番号も制定番号として落とす', () => {
+  // e-Gov の法令番号で「年」と「第」の間が最も長い例（78 字）。
+  const lawNum =
+    '令和三年内閣府・公正取引委員会・個人情報保護委員会・総務省・法務省・財務省・文部科学省・厚生労働省・農林水産省・経済産業省・国土交通省・環境省・原子力規制委員会規則第二号';
+  assert.equal(normalizeLawName(`${lawNum}（実質の題名）`), '実質の題名');
+});
+
+/** 同じ処理を数回走らせ、最も短かった時間（ms）を返す（一時的な揺れを除くため）。 */
+function bestOf(run: () => void, times = 3): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < times; i += 1) {
+    const started = performance.now();
+    run();
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
+}
+
+// 時間の閾値は CI の揺れで落ちないよう、手元の実測（2,000 字で 0.1 ms 未満、100,000 字で約 3 ms）より大きく取る。
+// 「年」と「第」の間に上限の無い書き方へ戻ると、100,000 字で数百 ms かかるので落ちる。
+test('normalizeLawName: 「元号◯年」が並び「第◯号」で終わらない 2,000 字でもすぐ終わる', () => {
+  const crafted = '昭和元年第一'.repeat(334).slice(0, 2000);
+  assert.equal(normalizeLawName(crafted), crafted);
+  assert.ok(bestOf(() => normalizeLawName(crafted)) < 50);
+});
+
+test('normalizeLawName: 同じ並びが 100,000 字でも長さに比例する時間で終わる', () => {
+  const crafted = '昭和元年第一'.repeat(16_667).slice(0, 100_000);
+  assert.ok(bestOf(() => normalizeLawName(crafted)) < 100);
+});
+
 test('extractLawIdentifier: 法形式の接尾辞を剥がして固有部分を残す', () => {
   assert.equal(extractLawIdentifier('防災庁設置法'), '防災庁');
   assert.equal(extractLawIdentifier('復興庁設置法'), '復興庁');

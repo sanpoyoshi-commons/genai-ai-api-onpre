@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { type HTMLElement, parse } from 'node-html-parser';
 import { decodeText } from './textDecode.js';
 
@@ -31,20 +32,27 @@ const BLOCK_TEXT_ELEMENTS = { script: false, noscript: false, style: false };
 
 /**
  * `<pre>` を差し戻すための目印の素。本文に同じ文字列が来ても取り違えないよう、実際に使う素は
- * 「元の HTML にも文書の文字にも現れない」ことを確かめてから決める（`uniqueMarkerSeed`）。
+ * これにランダムな値を足し、「元の HTML にも文書の文字にも現れない」ことを確かめてから決める（`uniqueMarkerSeed`）。
  *
  * `tests/lib/attachments/htmlText.test.ts` が本文に目印を混ぜる試験のためこの値を写し持っている。
  * ここを変えるときはテスト側も合わせる。
  */
 export const PRE_MARKER_SEED = '\u241fpre\u241f';
 
-/** 本文に現れない目印の素を作る。現れたら区切りの記号を足して伸ばす。 */
+/**
+ * 本文に現れない目印の素を作る。素の後ろにランダムな値を付け、本文に無いことを 1 回だけ確かめる。
+ *
+ * 1 文字ずつ伸ばしながら探し直すと、同じ記号を並べた本文で探す回数が本文の長さに比例し、
+ * 全体が長さの 2 乗の時間になる（数百 KB で数秒止まる）。ランダムな値なら当たることは事実上無く、
+ * 確かめるのは普通 1 回で済む。
+ */
 function uniqueMarkerSeed(...haystacks: string[]): string {
-  let seed = PRE_MARKER_SEED;
-  while (haystacks.some((haystack) => haystack.includes(seed))) {
-    seed += '\u241f';
+  for (;;) {
+    const seed = `${PRE_MARKER_SEED}${randomUUID()}\u241f`;
+    if (!haystacks.some((haystack) => haystack.includes(seed))) {
+      return seed;
+    }
   }
-  return seed;
 }
 
 const markerFor = (seed: string, index: number) => `${seed}${index}${seed}`;
@@ -62,7 +70,8 @@ function hasPreAncestor(element: HTMLElement): boolean {
  * 書き手の字下げなので落とす。コードの行には**行ごとの trim も空行の圧縮もかけない**。
  */
 function preformattedText(element: HTMLElement): string {
-  return element.text.replace(/\r\n/g, '\n').replace(/^\n/, '').replace(/\s+$/, '');
+  // 末尾の空白は trimEnd で落とす（`/\s+$/` は空白の長い並びで長さの 2 乗の時間がかかる）。
+  return element.text.replace(/\r\n/g, '\n').replace(/^\n/, '').trimEnd();
 }
 
 /** 整形のあとで、目印を `<pre>` の中身へ戻す。中身には整形をかけない。 */

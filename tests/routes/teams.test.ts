@@ -178,6 +178,8 @@ const deps = {
   histories: fakeHistories,
   idp: fakeIdp,
   apiKeys: fakeApiKeys,
+  // 既存のテストは単一ラベルの宛先（http://llm・http://x）を使うため、private を許可側にしておく。
+  endpointPolicy: { allowPrivateEndpoints: true, allowlist: ['llm', 'x'], invokableHostnames: [] },
 } as unknown as TeamsDeps;
 
 let currentAuth: AuthContext;
@@ -423,4 +425,115 @@ test('deleteInvokeExAppHistory: team/exApp 実在で本人 userId の履歴を�
   const res = await api(`/teams/${t.id}/exapps/${app.exAppId}/history?createdDate=1700000000000`, { method: 'DELETE' });
   assert.equal(res.status, 204);
   assert.deepEqual(fakeHistories.deleted, [{ teamId: t.id, exAppId: app.exAppId, userId: 'u-me', createdDate: '1700000000000' }]);
+});
+
+// ── AI アプリの宛先の検査（登録・更新・複製で、呼び出しと同じ検査に通す） ──
+const ENDPOINT_REJECTED = '許可されたエンドポイント以外のURLが指定されたか、URLの形式が不正です。';
+
+async function withEndpointPolicy(policy: TeamsDeps['endpointPolicy'], fn: () => Promise<void>): Promise<void> {
+  const saved = deps.endpointPolicy;
+  deps.endpointPolicy = policy;
+  try {
+    await fn();
+  } finally {
+    deps.endpointPolicy = saved;
+  }
+}
+
+const strictPolicy: TeamsDeps['endpointPolicy'] = {
+  allowPrivateEndpoints: false,
+  allowlist: [],
+  invokableHostnames: [{ kind: 'exact', hostname: 'api.example.com' }],
+};
+
+const createBody = (endpoint: string) =>
+  JSON.stringify({ exAppName: 'App', endpoint, placeholder: '', description: '', howToUse: '', apiKey: 'sk', status: 'draft' });
+
+test('createExApp: 許可されない宛先は 400（保存しない・URL を応答に出さない）', async () => {
+  await withEndpointPolicy(strictPolicy, async () => {
+    const t = await fakeTeams.create('A');
+    const before = exApps.size;
+    for (const endpoint of [
+      'https://other.example.com/run?key=SECRET-QUERY-VALUE', // 許可リストに無い
+      'http://api.example.com/run', // 公開の宛先は https だけ
+      'http://localhost:8080/run', // private は既定で拒否
+      'https://user:pass@api.example.com/run', // 利用者名とパスワード
+      'not a url',
+    ]) {
+      const res = await api(`/teams/${t.id}/exapps`, { method: 'POST', body: createBody(endpoint) });
+      assert.equal(res.status, 400, endpoint);
+      const text = await res.text();
+      assert.ok(text.includes(ENDPOINT_REJECTED), endpoint);
+      assert.ok(!text.includes('SECRET-QUERY-VALUE'), endpoint);
+    }
+    assert.equal(exApps.size, before);
+
+    const ok = await api(`/teams/${t.id}/exapps`, { method: 'POST', body: createBody('https://api.example.com/run') });
+    assert.equal(ok.status, 200);
+  });
+});
+
+test('updateExApp: endpoint を変える時だけ検査し、許可されない宛先は 400（更新しない）', async () => {
+  await withEndpointPolicy(strictPolicy, async () => {
+    const t = await fakeTeams.create('A');
+    const created = await fakeExApps.create({
+      teamId: t.id,
+      exAppName: 'orig',
+      endpoint: 'https://api.example.com/run',
+      placeholder: '',
+      description: '',
+      howToUse: '',
+    });
+    const bad = await api(`/teams/${t.id}/exapps/${created.exAppId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ endpoint: 'https://other.example.com/run' }),
+    });
+    assert.equal(bad.status, 400);
+    assert.ok((await bad.text()).includes(ENDPOINT_REJECTED));
+    const blank = await api(`/teams/${t.id}/exapps/${created.exAppId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ endpoint: '   ' }),
+    });
+    assert.equal(blank.status, 400);
+    const stored = exApps.get(`${t.id}:${created.exAppId}`);
+    assert.equal((stored?.config as Record<string, unknown> | undefined)?.endpoint, 'https://api.example.com/run');
+
+    // endpoint を送らない・空文字（据え置き）の更新は検査しない。
+    const keep = await api(`/teams/${t.id}/exapps/${created.exAppId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ description: 'updated', endpoint: '' }),
+    });
+    assert.equal(keep.status, 200);
+    const good = await api(`/teams/${t.id}/exapps/${created.exAppId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ endpoint: 'https://api.example.com/v2' }),
+    });
+    assert.equal(good.status, 200);
+  });
+});
+
+test('copyExApp: 複製元の宛先が今の設定で許可されなければ 400（作らない）', async () => {
+  const t = await fakeTeams.create('A');
+  const src = await fakeExApps.create({
+    teamId: t.id,
+    exAppName: 'src',
+    endpoint: 'https://other.example.com/run',
+    placeholder: '',
+    description: '',
+    howToUse: '',
+    copyable: true,
+  });
+  apiKeyStore.set(`${t.id}:${src.exAppId}`, 'sk-src');
+  const reqBody = JSON.stringify({ exAppName: 'copy', placeholder: '', description: '', howToUse: '', copyable: true, status: 'draft' });
+  await withEndpointPolicy(strictPolicy, async () => {
+    const before = exApps.size;
+    const res = await api(`/teams/${t.id}/exapps/${src.exAppId}/copy`, { method: 'POST', body: reqBody });
+    assert.equal(res.status, 400);
+    assert.ok((await res.text()).includes(ENDPOINT_REJECTED));
+    assert.equal(exApps.size, before);
+  });
+  await withEndpointPolicy({ ...strictPolicy, invokableHostnames: [{ kind: 'any' }] }, async () => {
+    const res = await api(`/teams/${t.id}/exapps/${src.exAppId}/copy`, { method: 'POST', body: reqBody });
+    assert.equal(res.status, 200);
+  });
 });

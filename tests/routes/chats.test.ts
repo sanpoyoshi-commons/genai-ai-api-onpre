@@ -5,6 +5,7 @@ import express from 'express';
 import { errorHandler } from '../../src/lib/http/createApiHandler.js';
 import type { ChatRecord, MessageRecord } from '../../src/lib/serialize/chat.js';
 import { requestContext } from '../../src/middleware/requestContext.js';
+import { ChatMessageLimitError, MESSAGES_PER_CHAT_MAX } from '../../src/repositories/messageRepository.js';
 import type { ChatsDeps } from '../../src/routes/chats/deps.js';
 import { createChatsRouter } from '../../src/routes/chats/index.js';
 import type { ToBeRecordedMessage } from '../../src/types/genaiWeb.js';
@@ -46,10 +47,21 @@ const fakeChats = {
 };
 
 const fakeMessages = {
-  async listByChat(chatId: string): Promise<MessageRecord[]> {
-    return messageStore.filter((m) => m.chatId === chatId);
+  async listByChat(
+    chatId: string,
+    { take, after }: { take: number; after?: string },
+  ): Promise<{ data: MessageRecord[]; nextCursor?: string }> {
+    const rows = messageStore
+      .filter((m) => m.chatId === chatId && (after === undefined || m.createdDate > after))
+      .sort((a, b) => (a.createdDate < b.createdDate ? -1 : 1));
+    const data = rows.slice(0, take);
+    return { data, nextCursor: rows.length > take ? data[data.length - 1]?.createdDate : undefined };
   },
   async batchCreate(inputs: ToBeRecordedMessage[], userId: string, chatId: string): Promise<MessageRecord[]> {
+    const existing = messageStore.filter((m) => m.chatId === chatId).length;
+    if (existing + inputs.length > MESSAGES_PER_CHAT_MAX) {
+      throw new ChatMessageLimitError(MESSAGES_PER_CHAT_MAX);
+    }
     const now = Date.now();
     const rows = inputs.map((m, i) => ({
       chatId,
@@ -73,7 +85,7 @@ let baseUrl: string;
 before(async () => {
   const app = express();
   app.use(requestContext);
-  app.use(express.json());
+  app.use(express.json({ limit: '48mb' })); // 本番の既定と同じ。上限の検証は zod に任せる。
   app.use((req, _res, next) => {
     req.auth = { userId: 'user-1', groups: [], claims: {} };
     next();
@@ -216,4 +228,125 @@ test('POST /chats/:chatId/messages は s3 extraData をストレージ未配線�
   });
   const res = await api(`/chats/${c.chatId}/messages`, { method: 'POST', body });
   assert.equal(res.status, 400);
+});
+
+function msg(i: number, extra: Partial<ToBeRecordedMessage> = {}): ToBeRecordedMessage {
+  return { role: 'user', content: `m${i}`, messageId: `id${i}`, usecase: 'chat', ...extra };
+}
+
+function postMessages(chatId: string, messages: unknown[]): Promise<Response> {
+  return api(`/chats/${chatId}/messages`, { method: 'POST', body: JSON.stringify({ messages }) });
+}
+
+test('POST /chats/:chatId/messages は 1 回 25 件までを受け、26 件で 400', async () => {
+  const c = await fakeChats.create('user-1');
+  const ok = await postMessages(c.chatId, Array.from({ length: 25 }, (_, i) => msg(i)));
+  assert.equal(ok.status, 200);
+
+  const ng = await postMessages(c.chatId, Array.from({ length: 26 }, (_, i) => msg(i)));
+  assert.equal(ng.status, 400);
+  assert.match(((await ng.json()) as { error?: string }).error ?? '', /too many messages/);
+});
+
+test('POST /chats/:chatId/messages は 1 件が 1MiB を超えると 400（content・trace の合計）', async () => {
+  const c = await fakeChats.create('user-1');
+  // 日本語 1 字は UTF-8 で 3 バイト。content 30 万字（約 900KB）は通る。
+  const ok = await postMessages(c.chatId, [msg(0, { content: 'あ'.repeat(300_000) })]);
+  assert.equal(ok.status, 200);
+
+  // content と trace を合わせて 1MiB を超えると断る。
+  const ng = await postMessages(c.chatId, [msg(1, { content: 'あ'.repeat(300_000), trace: 'x'.repeat(200_000) })]);
+  assert.equal(ng.status, 400);
+  assert.match(((await ng.json()) as { error?: string }).error ?? '', /message is too large/);
+  assert.equal(messageStore.length, 1);
+});
+
+test('POST /chats/:chatId/messages は extraData が 17 件以上で 400', async () => {
+  const c = await fakeChats.create('user-1');
+  const item = { type: 'json', name: 'a', source: { type: 'json', mediaType: 'application/json', data: '{}' } };
+  const ng = await postMessages(c.chatId, [msg(0, { extraData: Array(17).fill(item) })]);
+  assert.equal(ng.status, 400);
+  assert.match(((await ng.json()) as { error?: string }).error ?? '', /too many extraData items/);
+});
+
+test('POST /chats/:chatId/messages は長すぎる createdDate を 400', async () => {
+  const c = await fakeChats.create('user-1');
+  const ng = await postMessages(c.chatId, [msg(0, { createdDate: '1'.repeat(65) })]);
+  assert.equal(ng.status, 400);
+});
+
+test('POST /chats/:chatId/messages はチャットの件数が上限を超える書き込みを 400 にし、何も保存しない', async () => {
+  const c = await fakeChats.create('user-1');
+  for (let i = 0; i < MESSAGES_PER_CHAT_MAX; i++) {
+    messageStore.push({
+      chatId: c.chatId,
+      createdDate: `${1_700_000_000_000 + i}#0`,
+      userId: 'user-1',
+      role: 'user',
+      content: { content: `m${i}` },
+      feedback: 'none',
+      llmType: '',
+    });
+  }
+  const ng = await postMessages(c.chatId, [msg(0)]);
+  assert.equal(ng.status, 400);
+  assert.match(((await ng.json()) as { error?: string }).error ?? '', /too many messages in the chat/);
+  assert.equal(messageStore.length, MESSAGES_PER_CHAT_MAX);
+});
+
+test('GET /chats/:chatId/messages は take で区切り、lastEvaluatedKey で続きを読める', async () => {
+  const c = await fakeChats.create('user-1');
+  const created = await postMessages(
+    c.chatId,
+    Array.from({ length: 5 }, (_, i) => msg(i, { createdDate: `${1_700_000_000_000 + i}#0` })),
+  );
+  assert.equal(created.status, 200);
+
+  const first = await api(`/chats/${c.chatId}/messages?take=2`);
+  assert.equal(first.status, 200);
+  const page1 = (await first.json()) as { messages: { content: string }[]; lastEvaluatedKey?: string };
+  assert.deepEqual(
+    page1.messages.map((m) => m.content),
+    ['m0', 'm1'],
+  );
+  assert.ok(page1.lastEvaluatedKey);
+
+  const second = await api(
+    `/chats/${c.chatId}/messages?take=2&exclusiveStartKey=${encodeURIComponent(page1.lastEvaluatedKey ?? '')}`,
+  );
+  const page2 = (await second.json()) as { messages: { content: string }[]; lastEvaluatedKey?: string };
+  assert.deepEqual(
+    page2.messages.map((m) => m.content),
+    ['m2', 'm3'],
+  );
+
+  const third = await api(
+    `/chats/${c.chatId}/messages?take=2&exclusiveStartKey=${encodeURIComponent(page2.lastEvaluatedKey ?? '')}`,
+  );
+  const page3 = (await third.json()) as { messages: { content: string }[]; lastEvaluatedKey?: string };
+  assert.deepEqual(
+    page3.messages.map((m) => m.content),
+    ['m4'],
+  );
+  assert.equal(page3.lastEvaluatedKey, undefined);
+});
+
+test('GET /chats/:chatId/messages は take を省くと上限件数まで全件を返す（lastEvaluatedKey なし）', async () => {
+  const c = await fakeChats.create('user-1');
+  await postMessages(
+    c.chatId,
+    Array.from({ length: 3 }, (_, i) => msg(i, { createdDate: `${1_700_000_000_000 + i}#0` })),
+  );
+  const res = await api(`/chats/${c.chatId}/messages`);
+  const body = (await res.json()) as { messages: unknown[]; lastEvaluatedKey?: string };
+  assert.equal(body.messages.length, 3);
+  assert.equal(body.lastEvaluatedKey, undefined);
+});
+
+test('GET /chats/:chatId/messages は範囲外・整数でない take を 400', async () => {
+  const c = await fakeChats.create('user-1');
+  for (const take of ['0', String(MESSAGES_PER_CHAT_MAX + 1), '1.5', 'abc']) {
+    const res = await api(`/chats/${c.chatId}/messages?take=${take}`);
+    assert.equal(res.status, 400, `take=${take}`);
+  }
 });

@@ -3,7 +3,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { loadAuthConfig } from '../lib/auth/config.js';
 import { toAuthContext } from '../lib/auth/context.js';
 import { ApiError, unauthorized } from '../lib/http/errors.js';
-import { getRequestLogger } from './requestContext.js';
+import { getRequestLogger, setRequestUserId } from './requestContext.js';
 
 const AUTH_COMPONENT = 'api.auth';
 
@@ -45,6 +45,7 @@ export function createRequireAuth(key: VerifyKey, options: VerifyOptions): Reque
         audience: options.audience,
       });
       req.auth = toAuthContext(payload);
+      setRequestUserId(req.auth.userId);
       log.info(
         { event: 'login_succeeded', user_id: req.auth.userId, groups: req.auth.groups },
         'login succeeded',

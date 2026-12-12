@@ -44,6 +44,64 @@ interface Section {
   body: string;
 }
 
+/**
+ * 見出しとして扱う行の長さの上限（文字数）。これより長い行は本文として扱う。
+ * 見出しの判定は下の手書きの解析で行の長さに比例する時間で済むが、長い行を見出しにすると
+ * その全文が各チャンクの headerPath に写るので、現実の見出しより十分長いところで打ち切る。
+ */
+const HEADER_MAX_LINE_LENGTH = 500;
+
+/** `.` が一致しない行末の文字（`\n` は行の分割で既に除かれている）。 */
+const LINE_TERMINATOR = /[\r\u2028\u2029]/;
+
+/**
+ * 1 行を Markdown 見出し（# / ## / ###）として解析する。見出しでなければ undefined。
+ *
+ * 以前の正規表現 `/^(#{1,3})\s+(.+?)\s*$/` と同じ行を見出しとし、同じ見出し名を返す。ただし
+ * 正規表現は `\s+`・`(.+?)`・`\s*` が同じ空白を取り合うため、`#`＋空白の並び＋`a\rb` のように
+ * 一致しない行で行の長さの 3 乗の時間がかかった。ここでは先頭と末尾を 1 回ずつ見るだけにする。
+ */
+function parseHeader(line: string): { level: number; title: string } | undefined {
+  if (line.length > HEADER_MAX_LINE_LENGTH) {
+    return undefined;
+  }
+  let level = 0;
+  while (level < line.length && line[level] === '#') {
+    level++;
+  }
+  if (level < 1 || level > 3) {
+    return undefined;
+  }
+  const rest = line.slice(level);
+  // `\s+`：# の直後に空白が 1 文字以上要る。String#trim が除く文字は `\s` と同じ集合。
+  if (rest.length === 0 || rest[0]?.trim() !== '') {
+    return undefined;
+  }
+  const title = rest.trim();
+  if (title !== '') {
+    // `(.+?)` は行末の文字（CR・U+2028・U+2029）をまたげない。
+    return LINE_TERMINATOR.test(title) ? undefined : { level, title };
+  }
+  // 空白だけの行。正規表現は `\s+` を 1 文字以上残して後ろから戻り、行末の文字でない
+  // 最後の空白 1 文字（先頭の 1 文字を除く）を見出し名にしていた。同じ結果を返す。
+  for (let i = rest.length - 1; i >= 1; i--) {
+    const ch = rest[i] as string;
+    if (!LINE_TERMINATOR.test(ch)) {
+      return { level, title: ch };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 改行を `\n` にそろえる。Markdown（CommonMark）の行末と同じく CRLF と CR だけを改行とみなす
+ * （U+2028・U+2029 は改行にしない）。CRLF の文書でも段落の区切り `\n\n` が効き、CR だけの文書でも
+ * 見出しが取れる。
+ */
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
 /** Markdown 見出し（# / ## / ###）で一次分割し、見出し階層を headerPath に積む。 */
 function splitByMarkdownHeaders(text: string): Section[] {
   const lines = text.split('\n');
@@ -61,11 +119,10 @@ function splitByMarkdownHeaders(text: string): Section[] {
   };
 
   for (const line of lines) {
-    const m = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
-    if (m) {
+    const header = parseHeader(line);
+    if (header) {
       flush();
-      const level = (m[1] ?? '').length;
-      const title = m[2] ?? '';
+      const { level, title } = header;
       while (stack.length > 0 && (stack[stack.length - 1]?.level ?? 0) >= level) {
         stack.pop();
       }
@@ -87,7 +144,7 @@ function splitByMarkdownHeaders(text: string): Section[] {
 function mergeSplits(splits: string[], separator: string, maxSize: number, overlap: number): string[] {
   const sepLen = separator.length;
   const docs: string[] = [];
-  let current: string[] = [];
+  const current: string[] = [];
   let total = 0;
 
   for (const d of splits) {
@@ -164,7 +221,7 @@ function recursiveSplit(text: string, separators: string[], maxSize: number, ove
  */
 export function chunkDocument(text: string, options?: Partial<ChunkOptions>): DocumentChunk[] {
   const opts: ChunkOptions = { ...DEFAULT_CHUNK_OPTIONS, ...options };
-  const sections = splitByMarkdownHeaders(text);
+  const sections = splitByMarkdownHeaders(normalizeLineEndings(text));
 
   const pieces: Array<{ text: string; headerPath?: string }> = [];
   for (const section of sections) {

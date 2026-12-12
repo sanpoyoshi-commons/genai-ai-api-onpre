@@ -18,8 +18,8 @@ export interface AppOptions {
 
 /**
  * Express app 構築（上流 2 RestApi → 単一 Express 統合）。
- * 適用順序：相関コンテキスト → アクセスログ → JSON → health（認証外）
- *   → /api（requireAuth ゲート + リソース Router）→ エラー整形（最外）。
+ * 適用順序：相関コンテキスト → アクセスログ → health（認証外）
+ *   → /api（requireAuth ゲート → JSON 本文の解析 → リソース Router）→ エラー整形（最外）。
  */
 export function createApp(options: AppOptions = {}): Express {
   const app = express();
@@ -50,15 +50,25 @@ export function createApp(options: AppOptions = {}): Express {
   // body-parser は 2.4.0（GHSA-27r3-jxmh-p828 修正済み）。inflate: false は多層防御として残す
   // （api は圧縮した要求の本文を受けないので、Content-Encoding 付きの本文は展開せずに拒む）。
   // 外すかは別に判断する。
-  app.use(express.json({ limit: process.env.API_JSON_BODY_LIMIT ?? '48mb', inflate: false }));
+  //
+  // 解析は /api の認証ゲートの後でだけ行う（下の api Router の中）。ゲートより前に置くと、
+  // トークンの無い要求の本文まで上限いっぱい読み込んで JSON.parse することになり、
+  // 認証の無い利用者がメモリと CPU を使えてしまう。ゲート（requireAuth）はヘッダーだけを読み、
+  // health は GET だけで本文を使わない。
+  const jsonBody = express.json({
+    limit: process.env.API_JSON_BODY_LIMIT ?? '48mb',
+    inflate: false,
+  });
 
-  // health は認証外（docker compose up 起動確認・ヘルスチェック）。
+  // health は認証外（docker compose up 起動確認・ヘルスチェック）。本文は解析しない。
   app.use(healthRouter);
 
   // /api：全ルート共通 requireAuth ゲート配下にリソース Router を配置（B-1）。
+  // 本文の解析はゲートを通った要求に限る。
   if (options.apiGate) {
     const api = express.Router();
     api.use(options.apiGate);
+    api.use(jsonBody);
     if (options.apiRouter) {
       api.use(options.apiRouter);
     }

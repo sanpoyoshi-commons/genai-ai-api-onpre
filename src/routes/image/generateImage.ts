@@ -1,6 +1,7 @@
 import type { RequestHandler } from 'express';
 import { z } from 'zod';
 import { type ImageError, isImageError } from '../../image/errors.js';
+import { endDisconnectedResponse, watchClientDisconnect } from '../../lib/http/clientDisconnect.js';
 import { ApiError } from '../../lib/http/errors.js';
 import { createApiHandler } from '../../lib/http/createApiHandler.js';
 import { modelNotAllowedAsBadRequest } from '../../lib/llm/models.js';
@@ -24,10 +25,10 @@ const generateImageSchema = z.object({
  *
  * 上流は base64 を isBase64Encoded で返す（API GW がバイナリへ復号）。ローカルは API GW を介さないため、
  * base64 文字列を JSON 応答として返す（res.json で文字列リテラル化、フロントは base64 を直接扱う）。
- * モデル不許可は 400。
+ * モデル不許可は 400。利用者が応答の前に接続を切ったら、生成を中断し、何も書かずに閉じる。
  */
 export function createGenerateImageHandler(deps: ImageDeps): RequestHandler {
-  return createApiHandler(async ({ req }) => {
+  return createApiHandler(async ({ req, res, log }) => {
     const { model, params } = parseBody(generateImageSchema, req.body);
 
     let resolvedModel: string;
@@ -37,11 +38,20 @@ export function createGenerateImageHandler(deps: ImageDeps): RequestHandler {
       modelNotAllowedAsBadRequest(error);
     }
 
+    // 利用者が切ったら、待つのをやめてバックエンドのジョブを取り消しにいく。
+    const disconnect = watchClientDisconnect(res);
     let base64: string;
     try {
-      base64 = await deps.image.generateImage({ model: resolvedModel, params });
+      base64 = await deps.image.generateImage({ model: resolvedModel, params, signal: disconnect.signal });
     } catch (error) {
+      if (disconnect.signal.aborted) {
+        log.info({ event: 'image_client_aborted' }, 'image generation aborted by client');
+        endDisconnectedResponse(res);
+        return { status: 499 };
+      }
       imageErrorAsApiError(error);
+    } finally {
+      disconnect.dispose();
     }
     return { status: 200, body: base64 };
   });

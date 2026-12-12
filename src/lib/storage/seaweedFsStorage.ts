@@ -5,7 +5,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import type { FileStorage, PresignDownloadOptions } from './fileStorage.js';
+import { type FileStorage, ObjectTooLargeError, type PresignDownloadOptions } from './fileStorage.js';
 import { loadS3Config, type S3Config } from './s3Config.js';
 
 /**
@@ -66,13 +66,18 @@ export class SeaweedFsStorage implements FileStorage {
     return getSignedUrl(this.getPublic(), command, { expiresIn: options.expiresIn });
   }
 
-  async getObject(bucket: string, key: string): Promise<Uint8Array> {
+  async getObject(bucket: string, key: string, maxBytes: number): Promise<Uint8Array> {
     const res = await this.getInternal().send(new GetObjectCommand({ Bucket: bucket, Key: key }));
     if (!res.Body) {
       throw new Error(`オブジェクト本体が空です（bucket=${bucket} key=${key}）`);
     }
-    // AWS SDK v3 の SdkStream はバイト列化ヘルパを持つ（Node の Readable を一括バッファ化）。
-    return res.Body.transformToByteArray();
+    // 宣言された大きさで先に断る（本体は 1 バイトも読まずに接続を切る）。
+    if (res.ContentLength !== undefined && res.ContentLength > maxBytes) {
+      discardBody(res.Body);
+      throw new ObjectTooLargeError(maxBytes);
+    }
+    // 宣言を信じ切らない。読みながら数え、上限を超えたらその場で止める。
+    return readCapped(res.Body, maxBytes);
   }
 
   async putObject(bucket: string, key: string, body: Uint8Array, contentType?: string): Promise<void> {
@@ -108,6 +113,54 @@ function createClient(config: S3Config, endpoint: string): S3Client {
     requestChecksumCalculation: 'WHEN_REQUIRED',
     responseChecksumValidation: 'WHEN_REQUIRED',
   });
+}
+
+/** 本体のストリーム（Node の Readable か Web の ReadableStream）を読まずに閉じる。 */
+function discardBody(body: unknown): void {
+  const b = body as { destroy?: () => void; cancel?: () => Promise<void> };
+  if (typeof b.destroy === 'function') {
+    b.destroy();
+  } else if (typeof b.cancel === 'function') {
+    b.cancel().catch(() => {});
+  }
+}
+
+/**
+ * 本体を数えながら読み、`maxBytes` を超えたら読むのを止めて `ObjectTooLargeError` を投げる。
+ * Node では本体は Readable（非同期反復できる）。それ以外の形は SDK のヘルパで読んでから測る。
+ */
+async function readCapped(body: unknown, maxBytes: number): Promise<Uint8Array> {
+  if (!isAsyncIterable(body)) {
+    const bytes = await (body as { transformToByteArray(): Promise<Uint8Array> }).transformToByteArray();
+    if (bytes.byteLength > maxBytes) {
+      throw new ObjectTooLargeError(maxBytes);
+    }
+    return bytes;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of body) {
+      const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Uint8Array);
+      total += bytes.byteLength;
+      if (total > maxBytes) {
+        throw new ObjectTooLargeError(maxBytes);
+      }
+      chunks.push(bytes);
+    }
+  } catch (err) {
+    discardBody(body);
+    throw err;
+  }
+  return new Uint8Array(Buffer.concat(chunks, total));
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function'
+  );
 }
 
 function isNoSuchKey(err: unknown): boolean {

@@ -41,15 +41,19 @@ export function createOpenAICompatAdapter(config: OpenAICompatConfig): LLMAdapte
     supportsImages: true,
     async chat(input: ChatInput): Promise<ChatOutput> {
       try {
-        const res = await client.chat.completions.create({
-          model: resolveModel(input, config),
-          messages: toOpenAIMessages(input),
-          max_tokens: input.maxTokens ?? config.defaultMaxTokens,
-          temperature: input.temperature,
-          top_p: input.topP,
-          stop: input.stopSequences,
-          stream: false,
-        });
+        const res = await client.chat.completions.create(
+          {
+            model: resolveModel(input, config),
+            messages: toOpenAIMessages(input),
+            max_tokens: input.maxTokens ?? config.defaultMaxTokens,
+            temperature: input.temperature,
+            top_p: input.topP,
+            stop: input.stopSequences,
+            stream: false,
+          },
+          // 呼び出し側の中断で HTTP 要求ごと切る（Ollama 等は接続が切れると生成をやめる）。
+          { signal: input.signal },
+        );
         return mapChatCompletion(res);
       } catch (err) {
         throw toLLMError(err, backend, input.requestId);
@@ -79,21 +83,33 @@ export function createOpenAICompatAdapter(config: OpenAICompatConfig): LLMAdapte
       } catch (err) {
         throw toLLMError(err, backend, input.requestId);
       }
+      // SDK のストリームは中断されると例外を出さずに終わる。正常な終わりと取り違えないよう、ここで投げる。
+      if (input.signal?.aborted) {
+        throw abortedError(backend, input.requestId);
+      }
     },
   };
 }
 
+function abortedError(backend: string, requestId?: string): LLMError {
+  return new LLMError({ code: 'ABORTED', backend, message: '呼び出し側が要求を中断しました', requestId });
+}
+
 function openStream(client: OpenAI, input: ChatInput, config: OpenAICompatConfig) {
-  return client.chat.completions.create({
-    model: resolveModel(input, config),
-    messages: toOpenAIMessages(input),
-    max_tokens: input.maxTokens ?? config.defaultMaxTokens,
-    temperature: input.temperature,
-    top_p: input.topP,
-    stop: input.stopSequences,
-    stream: true,
-    stream_options: { include_usage: true }, // 最終チャンクに usage を同梱
-  });
+  return client.chat.completions.create(
+    {
+      model: resolveModel(input, config),
+      messages: toOpenAIMessages(input),
+      max_tokens: input.maxTokens ?? config.defaultMaxTokens,
+      temperature: input.temperature,
+      top_p: input.topP,
+      stop: input.stopSequences,
+      stream: true,
+      stream_options: { include_usage: true }, // 最終チャンクに usage を同梱
+    },
+    // 中断はストリームの読み出しにも効く（SDK が同じ signal で応答本文の読み込みを止める）。
+    { signal: input.signal },
+  );
 }
 
 /** ChatInput.model が空なら config の既定モデルへ委譲。双方空はモデル未指定エラー。 */

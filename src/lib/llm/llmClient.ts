@@ -1,4 +1,5 @@
 import type { UnrecordedMessage } from '../../types/genaiWeb.js';
+import type { LlmUsageReport, LlmUseCase } from './usage/tracker.js';
 
 /**
  * LLM 推論の seam（seam 注入＋実バックエンド配線は後続）。
@@ -24,6 +25,15 @@ export interface LlmGenerateInput {
    * ダイアグラム生成等の構造化出力（mermaid）は低温（〜0.2）の方が書式遵守が安定する。
    */
   temperature?: number;
+  /**
+   * 利用者が接続を切ったときなどの中断（任意）。abort されたらバックエンドへの要求を止める。
+   * ルートは `watchClientDisconnect`（src/lib/http/clientDisconnect.ts）で作った signal を渡す。
+   */
+  signal?: AbortSignal;
+  /** 呼び出した経路（使用量の記録の use_case）。 */
+  useCase: LlmUseCase;
+  /** 呼び出しが終わった時に、この回の使用量を受け取る（任意。ストリームの最後の行に使う）。 */
+  onUsage?: (report: LlmUsageReport) => void;
 }
 
 export interface LlmClient {

@@ -29,6 +29,11 @@ export interface ProcessTranscriptionJobDeps {
   adapter: TranscriptionAdapter;
   /** 音声バケット名（config が解決して渡す）。 */
   audioBucket: string;
+  /**
+   * 音声 1 件の大きさの上限（バイト、`TRANSCRIPTION_MAX_AUDIO_BYTES`）。超える音声は本体を読まずに
+   * ジョブを失敗で終える（再試行しても同じ大きさなので再配信しない）。
+   */
+  maxAudioBytes: number;
 }
 
 export function createTranscriptionJobProcessor(deps: ProcessTranscriptionJobDeps): JobProcessor {
@@ -45,7 +50,7 @@ export function createTranscriptionJobProcessor(deps: ProcessTranscriptionJobDep
 
     await deps.repo.markInProgress(jobName);
     try {
-      const audio = await deps.storage.getObject(deps.audioBucket, record.audioKey);
+      const audio = await deps.storage.getObject(deps.audioBucket, record.audioKey, deps.maxAudioBytes);
       const result = await deps.adapter.transcribe({
         audio,
         filename: basename(record.audioKey) || 'audio',

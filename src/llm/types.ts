@@ -61,6 +61,11 @@ export type ChatInput = {
   timeoutMs?: number;
   /** リクエスト識別子（ログ／トレース用）。 */
   requestId?: string;
+  /**
+   * 呼び出し側の中断（利用者が接続を切った等）。abort されたらバックエンドへの要求を止め、
+   * code=ABORTED の LLMError を投げる。タイムアウトとは別に扱う（再試行しない）。
+   */
+  signal?: AbortSignal;
 };
 
 /** chat の出力（非ストリーミング）。 */

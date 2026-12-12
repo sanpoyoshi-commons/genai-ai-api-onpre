@@ -1,3 +1,4 @@
+import type { Logger } from 'pino';
 import { Agent } from 'undici';
 import type { ApiKeyStore } from '../apikey/apiKeyStore.js';
 import { logger } from '../logger.js';
@@ -5,15 +6,16 @@ import type { FileStorage } from '../storage/fileStorage.js';
 import type { ExAppRepository } from '../../repositories/exAppRepository.js';
 import type { ExecutionContext, HistoryKey, InvokeHistoryRepository } from '../../repositories/invokeHistoryRepository.js';
 import type { ExAppStatusChecker, ExAppStatusResult } from '../../workers/processExAppJob.js';
-import type { ExAppExecConfig } from './config.js';
-import { assertAllowedEndpoint, EndpointNotAllowedError, type EndpointPolicy } from './endpointSecurity.js';
+import { type ExAppExecConfig, toEndpointPolicy } from './config.js';
+import { assertAllowedEndpoint, EndpointNotAllowedError } from './endpointSecurity.js';
+import { buildIdempotencyKey, IDEMPOTENCY_KEY_HEADER } from './idempotencyKey.js';
 
 /**
  * ExApp 外部呼び出しの本実装（worker checkStatus seam の実体）。
  *
  * worker-centric を維持する（設計方針）：invoke ルートは 202 即返し、worker が初回 POST から polling まで担う。
  * - 初回受信（履歴に statusUrl 無し）：endpoint/apiKey/inputs を引き、SSRF 検証 →`POST {inputs}` ＋
- *   ヘッダ（x-api-key／x-user-id）。202＋status_url なら statusUrl を永続化し done:false（以後 polling）。
+ *   ヘッダ（x-api-key／x-user-id／Idempotency-Key）。202＋status_url なら statusUrl を永続化し done:false（以後 polling）。
  *   それ以外の 2xx は同期成功＝outputs/artifacts を取り出して done:true。>=400 は error。
  * - 以後の受信（statusUrl 永続化済み）：`GET status_url`（apiKey 付）→ COMPLETED/ERROR/継続を判定。
  * artifacts(base64)・閾値超 outputs は SeaweedFS（artifactsBucket）へ退避し、履歴には参照（s3://）を持たせる。
@@ -31,6 +33,8 @@ export interface ExAppInvokerDeps {
   config: ExAppExecConfig;
   /** テスト注入用（既定はグローバル fetch）。 */
   fetchFn?: typeof fetch;
+  /** テスト注入用（既定は共有ロガーの子）。 */
+  log?: Pick<Logger, 'info' | 'warn'>;
 }
 
 /** 履歴へ書き戻す outputs の構造化形（artifacts 退避時）。テキストのみは string で返す。 */
@@ -44,22 +48,59 @@ interface ParsedBody {
   text: string;
 }
 
-const log = logger.child({ component: 'api.worker.exapp.invoker' });
+const defaultLog = logger.child({ component: 'api.worker.exapp.invoker' });
+
+/** 履歴の行に残すエラーの詳細の上限（JSON にしたときの文字数）。超えた分は切り詰める。 */
+export const MAX_ERROR_DETAILS_CHARS = 4096;
+/** 1 回の応答で受け付ける artifacts の件数の上限。1 件ずつの大きさは応答本文の上限で抑える。 */
+export const MAX_ARTIFACTS = 20;
+
+/**
+ * 応答本文が EXAPP_MAX_RESPONSE_BYTES を超えた。再試行しても同じ応答が返るため、ジョブを error で終える。
+ */
+export class ExAppResponseTooLargeError extends Error {
+  readonly code = 'EXAPP_RESPONSE_TOO_LARGE';
+  constructor(readonly limitBytes: number) {
+    super(`external app response exceeded ${limitBytes} bytes`);
+    this.name = 'ExAppResponseTooLargeError';
+  }
+}
+
+/**
+ * エラーの詳細を、履歴の行に入れられる大きさにする。小さいものはそのまま返し、大きいものは
+ * JSON の文字列の先頭だけを preview として残す。
+ */
+function boundDetails(details: unknown): unknown {
+  if (details === undefined) {
+    return undefined;
+  }
+  const serialized = typeof details === 'string' ? details : JSON.stringify(details);
+  if (serialized === undefined || serialized.length <= MAX_ERROR_DETAILS_CHARS) {
+    return details;
+  }
+  return { truncated: true, preview: serialized.slice(0, MAX_ERROR_DETAILS_CHARS) };
+}
 
 function errorOutputs(message: string, details?: unknown): { error: { message: string; details?: unknown } } {
-  return { error: details === undefined ? { message } : { message, details } };
+  const bounded = boundDetails(details);
+  return { error: bounded === undefined ? { message } : { message, details: bounded } };
 }
 
 /**
  * 相対 status_url を endpoint の origin に解決する（絶対 URL はそのまま）。
  * 解決後の origin が初回 endpoint と異なる場合は fail-closed で拒否する（異オリジン誘導・
  * `//host` 等のスキーム相対による origin 乗っ取りを塞ぐ defense-in-depth）。後段の
- * assertAllowedEndpoint（private/allowlist）と二重で SSRF を防ぐ。
+ * assertAllowedEndpoint（private/許可リスト）と二重で SSRF を防ぐ。拒否のエラーには URL を入れない。
  */
 function resolveStatusUrl(base: URL, statusUrl: string): string {
-  const resolved = new URL(statusUrl, base);
+  let resolved: URL;
+  try {
+    resolved = new URL(statusUrl, base);
+  } catch {
+    throw new EndpointNotAllowedError('EXAPP_STATUS_URL_INVALID', base.hostname);
+  }
   if (resolved.origin !== base.origin) {
-    throw new EndpointNotAllowedError(`status_url origin mismatch: ${resolved.origin} != ${base.origin}`);
+    throw new EndpointNotAllowedError('EXAPP_STATUS_URL_INVALID', base.hostname);
   }
   return resolved.toString();
 }
@@ -75,43 +116,88 @@ function decodeBase64(b64: string): Uint8Array | null {
 
 /** ストレージキーに使えない文字を除去する（パストラバーサル/区切り混入を防ぐ）。 */
 function sanitizeName(name: string): string {
-  return name.replace(/[^\w.\-]+/g, '_').slice(0, 120) || 'file';
+  return name.replace(/[^\w.-]+/g, '_').slice(0, 120) || 'file';
 }
 
 export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
   const doFetch = deps.fetchFn ?? fetch;
-  const policy: EndpointPolicy = {
-    allowPrivateEndpoints: deps.config.allowPrivateEndpoints,
-    allowlist: deps.config.endpointAllowlist,
-  };
+  const log = deps.log ?? defaultLog;
+  const policy = toEndpointPolicy(deps.config);
 
-  // Node 既定 fetch(undici) の headersTimeout/bodyTimeout（各 300s 既定）は AbortController
+  // Node 既定 fetch(undici) の headersTimeout/bodyTimeout（各 300s 既定）は全体の期限
   // （EXAPP_HTTP_TIMEOUT_MS）より先に発火し、5 分超の長時間 ExApp（CPU 上の law-rag 等）を
-  // "fetch failed" で切断する。タイムアウト制御を AbortController に一本化するため、undici の各
-  // タイムアウトを httpTimeoutMs に揃えた専用 dispatcher を使う。
+  // "fetch failed" で切断する。期限の制御を AbortSignal に一本化するため、undici の各
+  // タイムアウトを httpTimeoutMs に揃えた専用 dispatcher を使う。bodyTimeout はチャンクの間の
+  // 空き時間の上限にすぎないため、全体の期限は request() の signal が受け持つ。
   const longTimeoutDispatcher = new Agent({
     headersTimeout: deps.config.httpTimeoutMs,
     bodyTimeout: deps.config.httpTimeoutMs,
   });
 
-  async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.config.httpTimeoutMs);
-    try {
-      // dispatcher は Node 同梱 undici-types の RequestInit には型として無いため unknown 経由で渡す
-      // （ランタイムでは Node の fetch が init.dispatcher を尊重する）。
-      return await doFetch(url, {
-        ...init,
-        signal: controller.signal,
-        dispatcher: longTimeoutDispatcher,
-      } as unknown as RequestInit);
-    } finally {
-      clearTimeout(timer);
-    }
+  /**
+   * 1 回の HTTP を、ヘッダーの受信から本文を読み終えるまで、EXAPP_HTTP_TIMEOUT_MS の期限 1 つの下で行う。
+   * 本文を少しずつ送り続ける宛先でも、期限で打ち切る。jobSignal（ジョブ全体の期限）が先に切れても打ち切る。
+   * 期限切れは AbortSignal の理由を throw する（通信エラーと同じく再試行に回る）。
+   */
+  async function request(url: string, init: RequestInit, jobSignal: AbortSignal | undefined): Promise<{ res: Response; parsed: ParsedBody }> {
+    const timeout = AbortSignal.timeout(deps.config.httpTimeoutMs);
+    const signal = jobSignal ? AbortSignal.any([timeout, jobSignal]) : timeout;
+    // dispatcher は Node 同梱 undici-types の RequestInit には型として無いため unknown 経由で渡す
+    // （ランタイムでは Node の fetch が init.dispatcher を尊重する）。
+    const res = await doFetch(url, {
+      ...init,
+      signal,
+      dispatcher: longTimeoutDispatcher,
+    } as unknown as RequestInit);
+    const parsed = await readBody(res, signal);
+    return { res, parsed };
   }
 
-  async function readBody(res: Response): Promise<ParsedBody> {
-    const text = await res.text();
+  /**
+   * 本文を、大きさを数えながら読む。EXAPP_MAX_RESPONSE_BYTES を超えたら読み込みを中断して
+   * ExAppResponseTooLargeError を投げる。signal が切れたら、ストリームを中断して signal の理由を投げる。
+   */
+  async function readBodyText(res: Response, signal: AbortSignal): Promise<string> {
+    const limit = deps.config.maxResponseBytes;
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > limit) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new ExAppResponseTooLargeError(limit);
+    }
+    if (!res.body) {
+      return '';
+    }
+    const reader = res.body.getReader();
+    // fetch の実装によらず、期限で読み込みを確実に止める（cancel で待っている read() を終わらせる）。
+    const onAbort = (): void => {
+      reader.cancel(signal.reason).catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      signal.throwIfAborted();
+      for (;;) {
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        if (done) {
+          break;
+        }
+        total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel().catch(() => undefined);
+          throw new ExAppResponseTooLargeError(limit);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  async function readBody(res: Response, signal: AbortSignal): Promise<ParsedBody> {
+    const text = await readBodyText(res, signal);
     try {
       const json = JSON.parse(text);
       return { json: json !== null && typeof json === 'object' ? (json as Record<string, unknown>) : null, text };
@@ -140,6 +226,17 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
     const createdMs = key.createdDate.getTime();
 
     const rawArtifacts = parsed.json?.artifacts;
+    if (Array.isArray(rawArtifacts) && rawArtifacts.length > MAX_ARTIFACTS) {
+      log.warn({ event: 'exapp_too_many_artifacts', count: rawArtifacts.length }, 'exapp returned too many artifacts');
+      return {
+        done: true,
+        status: 'error',
+        outputs: errorOutputs(`external app returned more than ${MAX_ARTIFACTS} artifacts`, {
+          code: 'EXAPP_TOO_MANY_ARTIFACTS',
+          count: rawArtifacts.length,
+        }),
+      };
+    }
     if (Array.isArray(rawArtifacts) && deps.artifactsBucket) {
       let idx = 0;
       for (const a of rawArtifacts) {
@@ -181,9 +278,10 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
     inputs: unknown,
     userId: string,
     key: HistoryKey,
+    signal: AbortSignal | undefined,
   ): Promise<ExAppStatusResult> {
     const url = assertAllowedEndpoint(endpoint, policy);
-    const res = await fetchWithTimeout(url.toString(), {
+    const { res, parsed } = await request(url.toString(), {
       method: 'POST',
       // 検証済み URL のみへ送る。リダイレクト追従で未検証の内部宛へ飛ぶ SSRF 抜けを塞ぐ（fail-closed）。
       redirect: 'error',
@@ -191,10 +289,11 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
         'Content-Type': 'application/json',
         ...(apiKey ? { 'x-api-key': apiKey } : {}),
         'x-user-id': userId,
+        // 再配信で同じ入力を POST し直しても同じ値になる。ExApp が送り直しを同じ要求として扱える。
+        [IDEMPOTENCY_KEY_HEADER]: buildIdempotencyKey(key),
       },
       body: JSON.stringify({ inputs: inputs ?? {} }),
-    });
-    const parsed = await readBody(res);
+    }, signal);
 
     // 非同期：202＋status_url。statusUrl を解決・検証して永続化し、以後 polling へ。
     const statusUrl = typeof parsed.json?.status_url === 'string' ? parsed.json.status_url : null;
@@ -216,15 +315,19 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
     return buildSuccess(parsed, key);
   }
 
-  async function pollStatus(statusUrl: string, apiKey: string | null, key: HistoryKey): Promise<ExAppStatusResult> {
+  async function pollStatus(
+    statusUrl: string,
+    apiKey: string | null,
+    key: HistoryKey,
+    signal: AbortSignal | undefined,
+  ): Promise<ExAppStatusResult> {
     const url = assertAllowedEndpoint(statusUrl, policy);
-    const res = await fetchWithTimeout(url.toString(), {
+    const { res, parsed } = await request(url.toString(), {
       method: 'GET',
       // リダイレクト追従による SSRF 抜けを塞ぐ（fail-closed）。
       redirect: 'error',
       headers: { ...(apiKey ? { 'x-api-key': apiKey } : {}) },
-    });
-    const parsed = await readBody(res);
+    }, signal);
 
     if (res.status >= 400) {
       log.warn({ event: 'exapp_poll_error', status_code: res.status }, 'exapp status poll returned error');
@@ -242,7 +345,7 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
     return { done: false };
   }
 
-  const checker: ExAppStatusChecker = async (message, _job) => {
+  const checker: ExAppStatusChecker = async (message, _job, signal) => {
     const key: HistoryKey = {
       teamId: message.teamId,
       exAppId: message.exAppId,
@@ -260,19 +363,28 @@ export function createExAppInvoker(deps: ExAppInvokerDeps): ExAppStatusChecker {
       const apiKey = await deps.apiKeys.getApiKey(message.teamId, message.exAppId);
 
       if (ctx.statusUrl) {
-        return await pollStatus(ctx.statusUrl, apiKey, key);
+        return await pollStatus(ctx.statusUrl, apiKey, key, signal);
       }
 
       const endpoint = await deps.exApps.findEndpoint(message.teamId, message.exAppId);
       if (!endpoint) {
         return { done: true, status: 'error', outputs: errorOutputs('external app endpoint is not configured') };
       }
-      return await firstPost(endpoint, apiKey, ctx.inputs, message.userId, key);
+      return await firstPost(endpoint, apiKey, ctx.inputs, message.userId, key, signal);
     } catch (err) {
+      // 大きすぎる応答は再試行しても変わらないため error 完了で打ち切る（期限切れは再試行に回す）。
+      if (err instanceof ExAppResponseTooLargeError) {
+        log.warn({ event: 'exapp_response_too_large', limit_bytes: err.limitBytes }, 'exapp response exceeded the size limit');
+        return { done: true, status: 'error', outputs: errorOutputs(err.message, { code: err.code }) };
+      }
       // SSRF 拒否は再試行しても通らないため error 完了で打ち切る。
       if (err instanceof EndpointNotAllowedError) {
-        log.warn({ event: 'exapp_endpoint_blocked', reason: err.message }, 'exapp endpoint blocked by SSRF guard');
-        return { done: true, status: 'error', outputs: errorOutputs(err.message) };
+        // URL の全体はクエリに鍵が入ることがあるため出さない。理由コードとホスト名だけ。
+        log.warn(
+          { event: 'exapp_endpoint_blocked', reason_code: err.code, host: err.host },
+          'exapp endpoint blocked by SSRF guard',
+        );
+        return { done: true, status: 'error', outputs: errorOutputs(err.invokeMessage, { code: err.code }) };
       }
       // 通信エラー（timeout 等）は throw して runPollExAppStatus のリトライ（backoff 再配信）に委ねる。
       throw err;

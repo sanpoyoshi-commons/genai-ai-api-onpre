@@ -8,7 +8,7 @@ function makeFakeStorage() {
   const store = new Map<string, Uint8Array>();
   return {
     puts: [] as { bucket: string; key: string }[],
-    gets: [] as { bucket: string; key: string }[],
+    gets: [] as { bucket: string; key: string; maxBytes: number }[],
     /** 既にストレージ上にあるオブジェクト（他の利用者のものを含む）を置く。 */
     seed(bucket: string, key: string, value: unknown): void {
       store.set(`${bucket}/${key}`, new Uint8Array(Buffer.from(JSON.stringify(value), 'utf8')));
@@ -17,8 +17,8 @@ function makeFakeStorage() {
       this.puts.push({ bucket, key });
       store.set(`${bucket}/${key}`, body);
     },
-    async getObject(bucket: string, key: string): Promise<Uint8Array> {
-      this.gets.push({ bucket, key });
+    async getObject(bucket: string, key: string, maxBytes: number): Promise<Uint8Array> {
+      this.gets.push({ bucket, key, maxBytes });
       const v = store.get(`${bucket}/${key}`);
       if (!v) {
         throw new Error(`not found: ${bucket}/${key}`);
@@ -67,6 +67,8 @@ test('large inputs are offloaded to storage and rehydrated on read', async () =>
   // 読取（findExecution）で透過復元される。
   const ctx = await repo.findExecution({ teamId: 't1', exAppId: 'a1', userId: 'u1', createdDate: key.createdDate });
   assert.deepEqual(ctx?.inputs, big);
+  // 読み戻しは大きさの上限（リクエスト本文の上限の既定と同じ 48MiB）を付けて読む。
+  assert.equal(storage.gets[0]?.maxBytes, 50_331_648);
 });
 
 test('small inputs are stored inline (no offload)', async () => {
@@ -95,7 +97,8 @@ test('no storage injected: large inputs stored inline (backward compat)', async 
 //
 // inputs は利用者が送った値がそのまま DB に入る（閾値以下なら退避しない）ため、退避マーカの形をした値も
 // 保存されうる。復元はその行自身の退避先（退避に使うバケット＋その行の team / exApp / user で作ったキー）に
-// 限る。以下は 3 つの読み出し経路（findExecution / findByKey / listByScope）すべてで確かめる。
+// 限る。以下は 3 つの読み出し経路（findExecution / findByKey / listByScope）すべてで確かめる（一覧は
+// 退避した inputs を読まない。下の「一覧は退避した inputs を読まない」を参照）。
 
 const INPUTS_BUCKET = 'artifacts';
 const STORED_DATE = new Date('2026-06-02T00:00:00.000Z');
@@ -186,7 +189,7 @@ for (const ref of foreignRefs) {
   });
 }
 
-test("an inputs marker pointing at the row's own offload key is still restored", async () => {
+test("an inputs marker pointing at the row's own offload key is restored by the single-row reads", async () => {
   const storage = makeFakeStorage();
   const key = 'inputs/t1/a1/u1/9ad3a0de-4444-4444-8444-444444444444.json';
   const own = { question: 'the row own offloaded inputs' };
@@ -196,8 +199,156 @@ test("an inputs marker pointing at the row's own offload key is still restored",
 
   const read = await readInputsEverywhere(repo);
 
-  assert.equal(storage.gets.length, 3, 'each read path restores the offloaded inputs');
-  for (const [path, inputs] of Object.entries(read)) {
-    assert.deepEqual(inputs, own, `${path} must restore the offloaded inputs`);
+  // 単件の読み出し（findExecution / findByKey）だけが復元し、一覧は読まない。
+  assert.equal(storage.gets.length, 2, 'only the single-row reads restore the offloaded inputs');
+  assert.deepEqual(read.findExecution, own);
+  assert.deepEqual(read.findByKey, own);
+  assert.deepEqual(read.listByScope, {}, 'the list leaves offloaded inputs out');
+});
+
+// --- 一覧は退避した inputs を読まない ----------------------------------------------
+//
+// 一覧は 1 ページ最大 100 件で、退避した inputs はそれぞれ JSON 本文の上限近くまでありうる。まとめて読むと
+// 1 回の GET でメモリを使い切りうるため、一覧ではストレージを読まず、空の inputs と印を返す。
+
+/** 退避済みの行を count 件（新しい順）と、インラインの行を 1 件返す Prisma。findUnique は先頭の行を返す。 */
+function makeManyOffloadedRowsPrisma(count: number): {
+  prisma: PrismaClient;
+  offloadedRows: { createdDate: Date; key: string }[];
+} {
+  const offloadedRows = Array.from({ length: count }, (_, i) => {
+    const hex = i.toString(16).padStart(12, '0');
+    return {
+      createdDate: new Date(STORED_DATE.getTime() + (count - i) * 1000),
+      key: `inputs/t1/a1/u1/9ad3a0de-5555-4555-8555-${hex}.json`,
+    };
+  });
+  const rows = [
+    ...offloadedRows.map((r) => ({
+      ...ROW_OWNER,
+      createdDate: r.createdDate,
+      teamNameSnapshot: 'T',
+      exAppNameSnapshot: 'A',
+      inputs: { __inputsRef: `s3://${INPUTS_BUCKET}/${r.key}` },
+      outputs: null,
+      status: 'success',
+    })),
+    {
+      ...ROW_OWNER,
+      createdDate: STORED_DATE,
+      teamNameSnapshot: 'T',
+      exAppNameSnapshot: 'A',
+      inputs: { question: 'small inline inputs' },
+      outputs: null,
+      status: 'success',
+    },
+  ];
+  const fake = {
+    invokeExAppHistory: {
+      async findMany(args: { take: number }) {
+        return rows.slice(0, args.take);
+      },
+      async findUnique(args: { where: { teamId_exAppId_userId_createdDate: { createdDate: Date } } }) {
+        const at = args.where.teamId_exAppId_userId_createdDate.createdDate.getTime();
+        return rows.find((r) => r.createdDate.getTime() === at) ?? null;
+      },
+    },
+  };
+  return { prisma: fake as unknown as PrismaClient, offloadedRows };
+}
+
+test('listing a page of 100 offloaded inputs never reads the storage', async () => {
+  const storage = makeFakeStorage();
+  const { prisma, offloadedRows } = makeManyOffloadedRowsPrisma(100);
+  for (const r of offloadedRows) {
+    storage.seed(INPUTS_BUCKET, r.key, { question: `inputs of ${r.key}` });
   }
+  const repo = new InvokeHistoryRepository(prisma, storage, INPUTS_BUCKET);
+
+  const listed = await repo.listByScope(ROW_OWNER.teamId, ROW_OWNER.exAppId, ROW_OWNER.userId);
+
+  assert.deepEqual(storage.gets, [], 'the list must not call getObject');
+  assert.equal(listed.data.length, 100);
+  assert.ok(listed.nextCursor, 'the inline row is on the next page');
+  for (const row of listed.data) {
+    assert.deepEqual(row.inputs, {});
+    assert.equal(row.inputsOffloaded, true);
+  }
+});
+
+/** updateMany の引数を記録し、決めた件数を返す最小 Prisma。 */
+function makeUpdateManyPrisma(count: number) {
+  const calls: { where: Record<string, unknown>; data: Record<string, unknown> }[] = [];
+  const fake = {
+    invokeExAppHistory: {
+      async updateMany(args: { where: Record<string, unknown>; data: Record<string, unknown> }) {
+        calls.push(args);
+        return { count };
+      },
+    },
+  };
+  return { calls, prisma: fake as unknown as PrismaClient };
+}
+
+const historyKey = { teamId: 't1', exAppId: 'a1', userId: 'u1', createdDate: new Date('2026-06-02T00:00:00.000Z') };
+
+test('updateResult returns true when the history row was updated', async () => {
+  const { calls, prisma } = makeUpdateManyPrisma(1);
+  const repo = new InvokeHistoryRepository(prisma);
+
+  assert.equal(await repo.updateResult(historyKey, 'success', 'ok'), true);
+  assert.deepEqual(calls[0]?.where, historyKey);
+  assert.deepEqual(calls[0]?.data, { status: 'success', outputs: 'ok' });
+});
+
+test('updateResult returns false instead of throwing when the history row is gone', async () => {
+  const { prisma } = makeUpdateManyPrisma(0);
+  const repo = new InvokeHistoryRepository(prisma);
+
+  assert.equal(await repo.updateResult(historyKey, 'error', null), false);
+});
+
+test('failIfRunning only targets a running row and writes error', async () => {
+  const { calls, prisma } = makeUpdateManyPrisma(0);
+  const repo = new InvokeHistoryRepository(prisma);
+
+  assert.equal(await repo.failIfRunning(historyKey, { error: { message: 'x' } }), false);
+  assert.deepEqual(calls[0]?.where, { ...historyKey, status: 'running' });
+  assert.deepEqual(calls[0]?.data, { status: 'error', outputs: { error: { message: 'x' } } });
+});
+
+test('inline inputs are listed as stored, without the offloaded mark', async () => {
+  const storage = makeFakeStorage();
+  const { prisma } = makeManyOffloadedRowsPrisma(1);
+  const repo = new InvokeHistoryRepository(prisma, storage, INPUTS_BUCKET);
+
+  const listed = await repo.listByScope(ROW_OWNER.teamId, ROW_OWNER.exAppId, ROW_OWNER.userId);
+
+  assert.equal(listed.data.length, 2);
+  assert.equal(listed.data[0]?.inputsOffloaded, true);
+  assert.deepEqual(listed.data[1]?.inputs, { question: 'small inline inputs' });
+  assert.equal(listed.data[1]?.inputsOffloaded, undefined);
+  assert.deepEqual(storage.gets, []);
+});
+
+test('the single-row read still restores an offloaded inputs left out of the list', async () => {
+  const storage = makeFakeStorage();
+  const { prisma, offloadedRows } = makeManyOffloadedRowsPrisma(100);
+  for (const r of offloadedRows) {
+    storage.seed(INPUTS_BUCKET, r.key, { question: `inputs of ${r.key}` });
+  }
+  const repo = new InvokeHistoryRepository(prisma, storage, INPUTS_BUCKET);
+  const target = offloadedRows[42];
+  assert.ok(target);
+
+  const single = await repo.findByKey(
+    ROW_OWNER.teamId,
+    ROW_OWNER.exAppId,
+    ROW_OWNER.userId,
+    String(target.createdDate.getTime()),
+  );
+
+  assert.deepEqual(single?.inputs, { question: `inputs of ${target.key}` });
+  assert.equal(single?.inputsOffloaded, undefined);
+  assert.deepEqual(storage.gets, [{ bucket: INPUTS_BUCKET, key: target.key, maxBytes: 50_331_648 }]);
 });

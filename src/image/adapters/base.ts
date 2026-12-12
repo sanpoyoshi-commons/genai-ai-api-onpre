@@ -1,5 +1,11 @@
 import type { ImageGenRequest } from '../types.js';
 
+/** generate の呼び出しごとの指定。 */
+export interface ImageGenerateOptions {
+  /** 呼び出し側の中断（利用者の切断等）。abort されたら待つのをやめ、code=ABORTED の ImageError を投げる。 */
+  signal?: AbortSignal;
+}
+
 /**
  * 画像生成アダプタの抽象 IF（LLMAdapter と対称）。
  *
@@ -9,5 +15,5 @@ import type { ImageGenRequest } from '../types.js';
 export interface ImageAdapter {
   readonly backend: string;
   /** 画像を生成し base64 文字列で返す。 */
-  generate(request: ImageGenRequest): Promise<string>;
+  generate(request: ImageGenRequest, options?: ImageGenerateOptions): Promise<string>;
 }

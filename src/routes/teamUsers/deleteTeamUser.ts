@@ -7,8 +7,9 @@ import { assertTeamAdminOrSystemAdmin } from '../../middleware/authz.js';
 import type { TeamUsersDeps } from './deps.js';
 
 // チーム管理者 or システム管理者。対象不在は 404。
-// 管理者を削除する場合は最後の管理者保護（管理者数 < 2 で 400）＋メンバーシップ削除＋IdP 管理者グループ離脱（seam・
-// 2 系統書込）。非管理者はグループ操作なしの単純削除。冪等に 204。
+// 管理者を削除する場合は最後の管理者保護（管理者数 < 2 で 400）＋メンバーシップ削除。
+// IdP の TeamAdmin グループは realm 全体で 1 つなので、削除後にどのチームでも管理者でなくなったときだけ離脱させる
+// （別チームの管理者を追加→削除して、そのチームでの目印を外せないようにする）。非管理者はグループ操作なし。冪等に 204。
 export function createDeleteTeamUserHandler(deps: TeamUsersDeps): RequestHandler {
   return createApiHandler(async ({ req, auth }) => {
     const teamId = requirePathParam(req, 'teamId');
@@ -26,7 +27,9 @@ export function createDeleteTeamUserHandler(deps: TeamUsersDeps): RequestHandler
         throw badRequest('最後のチーム管理者を削除することはできません。');
       }
       await deps.teamUsers.delete(teamId, userId);
-      await deps.idp.removeUserFromGroup(userId, TEAM_ADMIN_GROUP);
+      if ((await deps.teamUsers.countAdminTeamsByUser(userId)) === 0) {
+        await deps.idp.removeUserFromGroup(userId, TEAM_ADMIN_GROUP);
+      }
     } else {
       await deps.teamUsers.delete(teamId, userId);
     }

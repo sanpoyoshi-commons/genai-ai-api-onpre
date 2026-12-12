@@ -31,7 +31,13 @@ export const LAW_NAME_SYSTEM_PROMPT = `あなたは日本の法令に精通し�
 
 // クエリ中の法令名らしき表記（移植元 _QUERY_LAW_NAME_PATTERN）。語の後ろに漢字・カタカナが続く所では
 // 切らない（「業務方法書」から「業務方法」を切り出さない）。
-const QUERY_LAW_NAME_PATTERN = /[一-龥ァ-ヴー]+(?:法律|法|規則|政令|条例|省令)(?![一-龥ァ-ヴー])/g;
+//
+// 先頭の後読み (?<!…) で、照合を漢字・カタカナの連なりの先頭からだけ始める。接尾辞の字（法・規則など）は
+// 先頭の文字クラスにも含まれ、末尾の否定の先読みも同じクラスなので、一致は必ず連なりの末尾で終わり、
+// 先頭から始めて失敗した連なりは途中から始めても失敗する。よって後読みを足しても抽出結果は変わらない。
+// 後読みが無いと、漢字で終わる長い連なりで各位置から連なりの末尾まで戻り直すため、長さの 2 乗の時間がかかる。
+const QUERY_LAW_NAME_PATTERN =
+  /(?<![一-龥ァ-ヴー])[一-龥ァ-ヴー]+(?:法律|法|規則|政令|条例|省令)(?![一-龥ァ-ヴー])/g;
 
 const MAX_LAW_NAMES = 10;
 
@@ -86,7 +92,7 @@ export function parseLawNames(responseText: string): string[] {
   const stage4Patterns = [
     /\*\*([^*]*(?:法律|法|規則|省令|政令|条例)[^*]*)\*\*/g,
     /\*([^*]*(?:法律|法|規則|省令|政令|条例)[^*]*)\*/g,
-    /[*\-]\s*(.+?(?:法律|法|規則|省令|政令|条例)[^\n（(]*)/g,
+    /[*-]\s*(.+?(?:法律|法|規則|省令|政令|条例)[^\n（(]*)/g,
   ];
   for (const pattern of stage4Patterns) {
     const matches = [...text.matchAll(pattern)].map((mm) => mm[1] ?? '');
@@ -240,6 +246,7 @@ export class LawNameEstimator {
         { role: 'user', content: query },
       ],
       requestId,
+      useCase: 'law_rag',
     });
     return parseLawNames(raw);
   }

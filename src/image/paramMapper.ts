@@ -1,6 +1,7 @@
 import { z } from 'zod';
+import { isWithinImageLimits, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, sniffImage } from '../lib/attachments/imageSniff.js';
 import { ImageError } from './errors.js';
-import type { ImageGenMode, ImageGenRequest, SourceImageParams } from './types.js';
+import type { ImageGenRequest, SourceImageParams } from './types.js';
 
 /**
  * GenerateImageParams（標準化パラメータ・MIT アイデア領域）→ バックエンド非依存の ImageGenRequest 写像
@@ -54,6 +55,12 @@ export function mapToImageGenRequest(model: string, params: Record<string, unkno
     invalid(parsed.error.issues[0]?.message ?? '画像生成パラメータが不正です');
   }
   const p: SourceImageParams = parsed.data;
+  if (p.initImage !== undefined) {
+    p.initImage = checkInputImage('initImage', p.initImage);
+  }
+  if (p.maskImage !== undefined) {
+    p.maskImage = checkInputImage('maskImage', p.maskImage);
+  }
 
   // sd.cpp/SD 系に存在しないモードを明示的に弾く（501 相当）。
   if (p.taskType && UNSUPPORTED_TASK_TYPES.has(p.taskType)) {
@@ -103,6 +110,27 @@ export function mapToImageGenRequest(model: string, params: Record<string, unkno
   }
 
   return request;
+}
+
+/**
+ * 入力画像（base64）を復号し、チャットの添付と同じ判定（中身が PNG か JPEG・寸法の上限）に通す。
+ *
+ * sd-server（stable-diffusion.cpp）は stb_image で PNG・JPEG 以外の多くの形式も読み、画素数の上限も持たない。
+ * ヘッダで大きな寸法を宣言した画像を渡すと、その寸法に見合う画素の領域を確保させられうる。よって送る前に api で弾く。
+ *
+ * 返すのは**復号したバイトを base64 へ符号化し直したもの**。`Buffer.from(…, 'base64')` は不正な文字を
+ * 読み飛ばすため、元の文字列をそのまま送ると、検査したバイトと sd-server が復号するバイトが食い違いうる。
+ */
+function checkInputImage(field: 'initImage' | 'maskImage', base64: string): string {
+  const bytes = Buffer.from(base64, 'base64');
+  const sniffed = sniffImage(new Uint8Array(bytes));
+  if (!sniffed) {
+    invalid(`${field} は PNG か JPEG の画像（base64）にしてください`);
+  }
+  if (!isWithinImageLimits(sniffed)) {
+    invalid(`${field} が大きすぎます（各辺 ${MAX_IMAGE_SIDE}px 以下・画素数 ${MAX_IMAGE_PIXELS} 以下）`);
+  }
+  return bytes.toString('base64');
 }
 
 /** 重み付きプロンプトを正負へ振り分け、SD 注意記法へ整形する。weight<0 を negative、>=0 を positive とする。 */

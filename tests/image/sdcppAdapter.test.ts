@@ -156,3 +156,62 @@ test('img_gen 応答に id が無いと INTERNAL', async () => {
     (e) => isImageError(e) && e.code === 'INTERNAL',
   );
 });
+
+test('中断: ポーリング中に signal が abort されたら、ジョブを取り消して ABORTED で終わる', async () => {
+  const captured: { url: string; method?: string }[] = [];
+  const controller = new AbortController();
+  let polls = 0;
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    captured.push({ url: String(url), method: init?.method });
+    const u = String(url);
+    if (u.endsWith('/img_gen')) {
+      return new Response(JSON.stringify({ id: 'job9', status: 'queued' }), { status: 202 });
+    }
+    if (u.endsWith('/cancel')) {
+      return new Response('{}', { status: 200 });
+    }
+    polls += 1;
+    if (polls === 2) {
+      // 2 回目のポーリングの後で利用者が切った。
+      controller.abort();
+    }
+    return new Response(JSON.stringify({ id: 'job9', status: 'queued' }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(adapter(fetchImpl).generate(baseReq, { signal: controller.signal }), (err: unknown) => {
+    assert.ok(isImageError(err));
+    assert.equal(err.code, 'ABORTED');
+    return true;
+  });
+  const cancel = captured.find((c) => c.url.endsWith('/sdcpp/v1/jobs/job9/cancel'));
+  assert.ok(cancel, 'cancel が送られていない');
+  assert.equal(cancel.method, 'POST');
+  assert.equal(polls, 2, '中断のあとはポーリングを続けない');
+});
+
+test('中断: 投入の前に abort 済みなら、ジョブを作らない', async () => {
+  const captured: { url: string; body?: string }[] = [];
+  const fetchImpl = scriptedFetch([[202, { id: 'job1', status: 'queued' }]], captured);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(adapter(fetchImpl).generate(baseReq, { signal: controller.signal }), (err: unknown) => {
+    assert.ok(isImageError(err));
+    assert.equal(err.code, 'ABORTED');
+    return true;
+  });
+  assert.equal(captured.length, 0);
+});
+
+test('中断: signal を渡しても、中断されなければ従来どおり完了する', async () => {
+  const captured: { url: string; body?: string }[] = [];
+  const fetchImpl = scriptedFetch(
+    [
+      [202, { id: 'job1', status: 'queued' }],
+      [200, { id: 'job1', status: 'completed', result: { images: [{ index: 0, b64_json: 'OK' }] } }],
+    ],
+    captured,
+  );
+  const out = await adapter(fetchImpl).generate(baseReq, { signal: new AbortController().signal });
+  assert.equal(out, 'OK');
+  assert.ok(!captured.some((c) => c.url.endsWith('/cancel')));
+});

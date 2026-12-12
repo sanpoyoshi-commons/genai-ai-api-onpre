@@ -1,4 +1,5 @@
 import type { RequestHandler } from 'express';
+import { endDisconnectedResponse, watchClientDisconnect } from '../../lib/http/clientDisconnect.js';
 import { createApiHandler } from '../../lib/http/createApiHandler.js';
 import { notFound } from '../../lib/http/errors.js';
 import { modelNotAllowedAsBadRequest, resolveTextModel } from '../../lib/llm/models.js';
@@ -24,7 +25,7 @@ const OUTPUT_TAG = /<([^>]+)>([\s\S]*?)<\/\1>/;
  * 「選択モデルでチャット／タイトルとも生成」が成立し、低 RAM 機での既定モデル二重ロードを避けられる。応答はタイトル文字列。
  */
 export function createPredictTitleHandler(deps: PredictDeps): RequestHandler {
-  return createApiHandler(async ({ req, auth }) => {
+  return createApiHandler(async ({ req, res, auth, log }) => {
     const { chat, prompt, id, model } = parseBody(predictTitleSchema, req.body);
     const chatId = decomposeChatId(chat.chatId);
 
@@ -40,11 +41,27 @@ export function createPredictTitleHandler(deps: PredictDeps): RequestHandler {
       modelNotAllowedAsBadRequest(error);
     }
 
-    const raw = await deps.llm.generate({
-      model: resolvedModel,
-      messages: [{ role: 'user', content: prompt }],
-      requestId: id,
-    });
+    // 利用者が切ったら LLM への要求も止め、タイトルも書き戻さない（中断は例外で届く）。
+    const disconnect = watchClientDisconnect(res);
+    let raw: string;
+    try {
+      raw = await deps.llm.generate({
+        model: resolvedModel,
+        messages: [{ role: 'user', content: prompt }],
+        requestId: id,
+        signal: disconnect.signal,
+        useCase: 'predict_title',
+      });
+    } catch (error) {
+      if (disconnect.signal.aborted) {
+        log.info({ event: 'predict_title_client_aborted' }, 'predict title request aborted by client');
+        endDisconnectedResponse(res);
+        return { status: 499 };
+      }
+      throw error;
+    } finally {
+      disconnect.dispose();
+    }
     const title = raw.replace(OUTPUT_TAG, '$2');
 
     await deps.chats.setTitle(chatId, title);

@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { extractPdfText, PdfTimeoutError } from '../../../src/lib/attachments/pdfText.js';
+import {
+  exceedsPdfDecodeBudget,
+  extractPdfText,
+  MAX_PDF_DECODED_BYTES,
+  PdfTimeoutError,
+  PdfTooLargeError,
+} from '../../../src/lib/attachments/pdfText.js';
+import { buildPaddedPdf, buildPdf } from './pdfBuilder.js';
 
 const fixture = (name: string) =>
   new Uint8Array(readFileSync(fileURLToPath(new URL(`../../fixtures/attachments/${name}`, import.meta.url))));
@@ -73,4 +80,39 @@ test('extractPdfText: 期限内なら時計を注入しても結果は変わら�
   const result = await extractPdfText(fixture('en-simple.pdf'), { ...OPTS, now: () => 0 });
   assert.equal(result.text.trim(), 'Hello attachment');
   assert.equal(result.truncated, false);
+});
+
+const MIB = 1024 * 1024;
+
+test('exceedsPdfDecodeBudget: FlateDecode を展開した合計で判定する（展開前の大きさではない）', async () => {
+  const pdf = await buildPaddedPdf(2 * MIB);
+  assert.ok(pdf.byteLength < 16 * 1024, `展開前は小さい: ${pdf.byteLength}`);
+  assert.equal(await exceedsPdfDecodeBudget(pdf, 1 * MIB), true);
+  assert.equal(await exceedsPdfDecodeBudget(pdf, 4 * MIB), false);
+});
+
+test('exceedsPdfDecodeBudget: 名前の #xx 書き換えと略称の Fl も FlateDecode として数える', async () => {
+  for (const filter of ['/Fl#61teDecode', '/Fl', '[/FlateDecode]']) {
+    const pdf = await buildPaddedPdf(2 * MIB, { filter });
+    assert.equal(await exceedsPdfDecodeBudget(pdf, 1 * MIB), true, filter);
+  }
+});
+
+test('exceedsPdfDecodeBudget: 展開で大きくなるフィルタを重ねたものは、それだけで超えたことにする', async () => {
+  const pdf = await buildPaddedPdf(1024, { doubleFlate: true });
+  assert.equal(await exceedsPdfDecodeBudget(pdf), true);
+  const lzwOverFlate = buildPdf(Buffer.from('x'), '[/FlateDecode /LZWDecode]');
+  assert.equal(await exceedsPdfDecodeBudget(lzwOverFlate), true);
+});
+
+test('exceedsPdfDecodeBudget: 素材の PDF は上限に掛からない', async () => {
+  for (const name of ['en-simple.pdf', 'ja-cid.pdf', 'many-pages.pdf']) {
+    assert.equal(await exceedsPdfDecodeBudget(fixture(name)), false, name);
+  }
+  assert.equal(MAX_PDF_DECODED_BYTES, 256 * MIB);
+});
+
+test('extractPdfText: 展開の上限を超える PDF は解析せず PdfTooLargeError', async () => {
+  const pdf = await buildPaddedPdf(1024, { doubleFlate: true });
+  await assert.rejects(() => extractPdfText(pdf, OPTS), (err: unknown) => err instanceof PdfTooLargeError);
 });

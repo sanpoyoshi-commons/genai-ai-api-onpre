@@ -7,7 +7,8 @@ import type { ExAppArtifactRef, ExAppInvokeStatus, InvokeExAppHistory } from '..
  * 内部 DB の status（running/success/error）を、フロント契約の ExAppInvokeStatus（大文字）へ写像する。
  * created_date は ms 文字列、teamName/exAppName は履歴の非正規化スナップショットを用いる（実行時点の永続値）。
  * outputs は DB の Json をフロント契約の string へ整形（object は JSON 文字列化、null は空文字）。progress は
- * 本リポでは未追跡のため空文字（フロント契約のフィールドは保つ）。
+ * 本リポでは未追跡のため空文字（フロント契約のフィールドは保つ）。一覧で退避した inputs を読まなかった行は
+ * inputs が空のオブジェクトで、inputsOffloaded: true を付ける（入力は単件取得で読む）。
  */
 const STATUS_MAP: Record<string, ExAppInvokeStatus> = {
   running: 'IN_PROGRESS',
@@ -57,5 +58,6 @@ export function toInvokeExAppHistory(row: HistoryRecord): InvokeExAppHistory {
     status: STATUS_MAP[row.status] ?? 'ACCEPTED',
     progress: '',
     ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+    ...(row.inputsOffloaded ? { inputsOffloaded: true } : {}),
   };
 }

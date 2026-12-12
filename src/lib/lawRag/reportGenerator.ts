@@ -173,6 +173,7 @@ export class ReportGenerator {
         { role: 'user', content: `クエリ: ${query}\n\n参考情報:\n${referencesText}` },
       ],
       requestId,
+      useCase: 'law_rag',
     });
     return stripReportPreamble(raw);
   }

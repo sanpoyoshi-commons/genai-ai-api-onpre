@@ -4,6 +4,7 @@ import { parseBody, requirePathParam } from '../../lib/http/validation.js';
 import { toExApp } from '../../lib/serialize/team.js';
 import { assertTeamAdminOrSystemAdmin } from '../../middleware/authz.js';
 import type { TeamsDeps } from './deps.js';
+import { assertRegistrableEndpoint } from './endpointCheck.js';
 import { updateExAppSchema } from './schemas.js';
 
 // チーム管理者 or システム管理者。部分更新（非対称規則は repository）。
@@ -15,6 +16,10 @@ export function createUpdateExAppHandler(deps: TeamsDeps): RequestHandler {
     await assertTeamAdminOrSystemAdmin(auth, teamId, (t, u) => deps.teamUsers.findMembership(t, u));
 
     const { apiKey, ...patch } = parseBody(updateExAppSchema, req.body);
+    // 空の endpoint は据え置き（repository の部分更新の規則）なので、値が来た時だけ検査する。
+    if (patch.endpoint !== undefined && patch.endpoint.length > 0) {
+      assertRegistrableEndpoint(patch.endpoint, deps.endpointPolicy);
+    }
     const updated = await deps.exApps.update(teamId, exAppId, patch);
     if (apiKey !== undefined) {
       await deps.apiKeys.setApiKey(teamId, exAppId, apiKey);

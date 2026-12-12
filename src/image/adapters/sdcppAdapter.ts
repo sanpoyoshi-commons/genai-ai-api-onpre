@@ -1,6 +1,6 @@
 import { ImageError, type ImageErrorCode } from '../errors.js';
 import type { ImageGenRequest, SdcppImgGenRequest, SdcppJobAccepted, SdcppJobStatus } from '../types.js';
-import type { ImageAdapter } from './base.js';
+import type { ImageAdapter, ImageGenerateOptions } from './base.js';
 
 /**
  * stable-diffusion.cpp server アダプタ（ネイティブ非同期 API）。
@@ -9,6 +9,12 @@ import type { ImageAdapter } from './base.js';
  * `result.images[0].b64_json` を返す（api.md 準拠）。同期 seam（generateImage: Promise<string>）の内側に
  * ポーリングを閉じ込める。fetch/sleep は注入可能（unit はモック注入＝openaiCompatAdapter と同方式）。
  * 経路固有失敗は toImageError で ImageError に正規化する。
+ *
+ * 呼び出し側の中断（options.signal。利用者の切断等）では、ポーリングをやめてジョブの取り消し
+ * （`POST /sdcpp/v1/jobs/{id}/cancel`）を best-effort で送る。sd-server が取り消せるのはキューで待つ
+ * ジョブだけで、生成が始まったジョブは最後まで走る。それでも、待ちのジョブが後続を塞ぐことは防げる。
+ * 投入（img_gen）の POST には signal を渡さない。途中で切ると、ジョブが受け付けられたのに id が
+ * 分からず取り消せなくなるため、投入は終わらせてから取り消す。
  */
 export interface SdcppAdapterConfig {
   baseURL: string;
@@ -44,7 +50,7 @@ export function createSdcppAdapter(config: SdcppAdapterConfig): ImageAdapter {
     return res.json();
   }
 
-  /** タイムアウト時のジョブ取消（best-effort・失敗は無視＝滞留防止が目的）。 */
+  /** タイムアウト・中断時のジョブ取消（best-effort・失敗は無視＝滞留防止が目的）。 */
   async function cancelJob(id: string): Promise<void> {
     try {
       await doFetch(`${base}/sdcpp/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
@@ -53,10 +59,10 @@ export function createSdcppAdapter(config: SdcppAdapterConfig): ImageAdapter {
     }
   }
 
-  async function getJob(id: string): Promise<SdcppJobStatus> {
+  async function getJob(id: string, signal?: AbortSignal): Promise<SdcppJobStatus> {
     let res: Response;
     try {
-      res = await doFetch(`${base}/sdcpp/v1/jobs/${encodeURIComponent(id)}`, { method: 'GET' });
+      res = await doFetch(`${base}/sdcpp/v1/jobs/${encodeURIComponent(id)}`, { method: 'GET', signal });
     } catch (err) {
       throw new ImageError({ code: 'NETWORK', backend: BACKEND, message: connMessage(err), cause: err });
     }
@@ -68,15 +74,35 @@ export function createSdcppAdapter(config: SdcppAdapterConfig): ImageAdapter {
 
   return {
     backend: BACKEND,
-    async generate(request: ImageGenRequest): Promise<string> {
+    async generate(request: ImageGenRequest, options: ImageGenerateOptions = {}): Promise<string> {
+      const { signal } = options;
+      // 投入前に切れていれば、ジョブを作らない。
+      if (signal?.aborted) {
+        throw abortedError();
+      }
       const accepted = (await postJson('/sdcpp/v1/img_gen', toWire(request))) as SdcppJobAccepted;
       if (!accepted?.id) {
         throw new ImageError({ code: 'INTERNAL', backend: BACKEND, message: 'img_gen 応答に job id がありません' });
       }
+      const abortJob = async (): Promise<never> => {
+        await cancelJob(accepted.id);
+        throw abortedError();
+      };
 
       const deadline = Date.now() + config.timeoutMs;
       for (;;) {
-        const job = await getJob(accepted.id);
+        if (signal?.aborted) {
+          return abortJob();
+        }
+        let job: SdcppJobStatus;
+        try {
+          job = await getJob(accepted.id, signal);
+        } catch (err) {
+          if (signal?.aborted) {
+            return abortJob();
+          }
+          throw err;
+        }
         const status = (job.status ?? '').toLowerCase();
         if (status === 'completed') {
           const b64 = job.result?.images?.[0]?.b64_json;
@@ -101,10 +127,38 @@ export function createSdcppAdapter(config: SdcppAdapterConfig): ImageAdapter {
             message: `画像生成が ${config.timeoutMs}ms 以内に完了しませんでした`,
           });
         }
-        await sleep(config.pollIntervalMs);
+        await sleepUnlessAborted(sleep(config.pollIntervalMs), signal);
       }
     },
   };
+}
+
+function abortedError(): ImageError {
+  return new ImageError({ code: 'ABORTED', backend: BACKEND, message: '呼び出し側が画像生成を中断しました' });
+}
+
+/** ポーリングの間隔を待つ。待っている途中で中断されたら、すぐに戻る（次の周回で取り消す）。 */
+function sleepUnlessAborted(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return wait;
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => resolve();
+    signal.addEventListener('abort', onAbort, { once: true });
+    wait.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /** 正規化リクエスト → sd.cpp ネイティブ img_gen JSON（api.md 準拠）。 */

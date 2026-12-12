@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ReceivedJob } from '../../src/lib/queue/exAppQueue.js';
 import { encodeTranscriptionJobMessage } from '../../src/lib/transcription/jobMessage.js';
+import { ObjectTooLargeError } from '../../src/lib/storage/fileStorage.js';
 import type { TranscriptionJobRecord } from '../../src/repositories/transcriptionJobRepository.js';
 import type { TranscriptionAdapter } from '../../src/transcription/adapters/base.js';
 import { TranscriptionError } from '../../src/transcription/errors.js';
@@ -82,6 +83,7 @@ test('happy path: IN_PROGRESS→正規化→COMPLETED 書き戻し・completed:t
     storage: fakeStorage(),
     adapter: fakeAdapter({ language: 'ja', text: '', segments: [{ text: '今日 は 晴れ' }] }),
     audioBucket: 'audio',
+    maxAudioBytes: 1024,
   });
 
   const result = await processJob(jobFor('job-1'));
@@ -99,6 +101,7 @@ test('冪等: 行不在は再処理せず completed:true', async () => {
     storage: fakeStorage(),
     adapter: fakeAdapter({ language: 'ja', text: '', segments: [] }),
     audioBucket: 'audio',
+    maxAudioBytes: 1024,
   });
   const result = await processJob(jobFor('missing'));
   assert.deepEqual(result, { completed: true });
@@ -112,6 +115,7 @@ test('冪等: 既 COMPLETED は再処理しない', async () => {
     storage: fakeStorage(),
     adapter: fakeAdapter({ language: 'ja', text: '', segments: [] }),
     audioBucket: 'audio',
+    maxAudioBytes: 1024,
   });
   const result = await processJob(jobFor('job-1'));
   assert.deepEqual(result, { completed: true });
@@ -128,6 +132,7 @@ test('一過性エラー（retryable）は throw して再配信に委ねる（F
       Promise.reject(new TranscriptionError({ code: 'NETWORK', backend: 'fake', message: 'down', retryable: true })),
     ),
     audioBucket: 'audio',
+    maxAudioBytes: 1024,
   });
   await assert.rejects(() => processJob(jobFor('job-1')), TranscriptionError);
   assert.deepEqual(repo.state.inProgress, ['job-1']);
@@ -145,9 +150,40 @@ test('恒久エラー（非 retryable）は FAILED 確定・completed:true（無
       ),
     ),
     audioBucket: 'audio',
+    maxAudioBytes: 1024,
   });
   const result = await processJob(jobFor('job-1'));
   assert.deepEqual(result, { completed: true });
   assert.equal(repo.state.failed.length, 1);
   assert.equal(repo.state.failed[0]?.error, 'bad audio');
+});
+
+test('音声が上限を超えると Whisper へ送らず FAILED 確定・completed:true（上限を storage に渡す）', async () => {
+  const repo = fakeRepo(queuedRecord());
+  const seen: number[] = [];
+  let transcribed = false;
+  const processJob = createTranscriptionJobProcessor({
+    repo,
+    storage: {
+      async getObject(_bucket: string, _key: string, maxBytes: number) {
+        seen.push(maxBytes);
+        throw new ObjectTooLargeError(maxBytes);
+      },
+    },
+    adapter: {
+      backend: 'fake',
+      async transcribe() {
+        transcribed = true;
+        return { language: 'ja', text: '', segments: [] };
+      },
+    },
+    audioBucket: 'audio',
+    maxAudioBytes: 1024,
+  });
+  const result = await processJob(jobFor('job-1'));
+  assert.deepEqual(result, { completed: true });
+  assert.deepEqual(seen, [1024]);
+  assert.equal(transcribed, false);
+  assert.equal(repo.state.failed.length, 1);
+  assert.match(repo.state.failed[0]?.error ?? '', /大きすぎます/);
 });

@@ -195,6 +195,31 @@ test('listInvokeExAppHistories: 本人履歴を status 写像して返す', asyn
   assert.equal(body.history[0].createdDate, '1700000000000');
 });
 
+test('listInvokeExAppHistories: 退避して読まなかった inputs には inputsOffloaded を付ける', async () => {
+  teams.set('tA', { id: 'tA', name: 'A', createdAt: now(), updatedAt: now() });
+  exApps.set('tA:e1', exAppRecord('tA', 'e1', 'アプリ1'));
+  const base = {
+    teamId: 'tA',
+    exAppId: 'e1',
+    userId: 'u1',
+    teamNameSnapshot: 'A',
+    exAppNameSnapshot: 'アプリ1',
+    outputs: null,
+    status: 'success',
+  };
+  histories = [
+    { ...base, createdDate: new Date(1700000000001), inputs: {}, inputsOffloaded: true },
+    { ...base, createdDate: new Date(1700000000000), inputs: { q: 1 } },
+  ];
+  const res = await api('/exapps/histories?teamId=tA&exAppId=e1');
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { history: Array<{ inputs: unknown; inputsOffloaded?: boolean }> };
+  assert.deepEqual(body.history[0]?.inputs, {});
+  assert.equal(body.history[0]?.inputsOffloaded, true);
+  assert.deepEqual(body.history[1]?.inputs, { q: 1 });
+  assert.equal('inputsOffloaded' in (body.history[1] ?? {}), false);
+});
+
 test('listInvokeExAppHistories: チーム/アプリ不在は 400', async () => {
   const res = await api('/exapps/histories?teamId=missing&exAppId=e1');
   assert.equal(res.status, 400);

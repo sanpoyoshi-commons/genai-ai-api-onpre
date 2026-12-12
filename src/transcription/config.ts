@@ -54,3 +54,21 @@ export function loadTranscriptionConfig(env: NodeJS.ProcessEnv = process.env): T
       });
   }
 }
+
+/**
+ * 文字起こしに渡す音声 1 件の大きさの上限（バイト）の既定値＝128MiB。10 進の整数で書く（compose の値と
+ * そのまま突き合わせられるように）。
+ *
+ * 待ち時間の既定（600 秒）で処理できそうな長さを目安にした。10 分の WAV（44.1kHz・16bit・ステレオ）は
+ * 約 101MiB、10 分の MP3（128kbps）は約 9.2MiB。音声は利用者が署名付き URL で直に上げるので大きさの
+ * 上限が無く、worker は 1 つで全利用者の文字起こしを受け持つ。上限を超える音声は読まずにジョブを失敗にする。
+ */
+export const TRANSCRIPTION_MAX_AUDIO_BYTES_DEFAULT = 134217728;
+
+/**
+ * `TRANSCRIPTION_MAX_AUDIO_BYTES` を読む。未設定・空文字・0 以下・数でない値は既定へ落とす
+ * （env の書き間違いで上限を外さない）。
+ */
+export function loadTranscriptionMaxAudioBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return parsePositiveInt(env.TRANSCRIPTION_MAX_AUDIO_BYTES) ?? TRANSCRIPTION_MAX_AUDIO_BYTES_DEFAULT;
+}

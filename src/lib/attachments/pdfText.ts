@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { constants as zlibConstants, createInflate } from 'node:zlib';
 
 /**
  * PDF の文字の取り出し（pdfjs-dist 6.3.289・Apache-2.0）。
@@ -15,8 +16,103 @@ import path from 'node:path';
  * `standardFontDataUrl` は必須ではない（`fetchStandardFontData` が例外を握って warn し null を返す）が、
  * 非埋め込みの標準フォントで毎回 warn が出るので渡しておく。`wasmUrl` は JS 実装へ落ちるので渡さない。
  *
- * 時間切れは、ページごとに await を挟み、期限を超えたらそこで打ち切る。
+ * 時間切れは、ページごとに await を挟み、期限を超えたらそこで打ち切る。ただしこれは止められる所で
+ * 止めるだけで、展開や解析の途中では止まらない。止まらない場合の打ち切りは、この処理を動かす
+ * 子プロセスを外から止めて行う（`isolatedParse.ts`）。
+ *
+ * 解析の前に、FlateDecode のストリームを展開した大きさの合計を数え、上限を超えたら解析しない
+ * （`exceedsPdfDecodeBudget`）。pdf.js は展開したバイト列を JavaScript のヒープの外に置くので、
+ * 子プロセスのヒープの上限では止まらないため（実測：261KB の PDF で展開後 256MiB）。
  */
+
+/** FlateDecode のストリームを展開した大きさの合計の上限。 */
+export const MAX_PDF_DECODED_BYTES = 256 * 1024 * 1024;
+
+export class PdfTooLargeError extends Error {
+  constructor() {
+    super('pdf streams expand beyond the budget');
+    this.name = 'PdfTooLargeError';
+  }
+}
+
+/** 展開で大きくなるフィルタ（略称を含む）。 */
+const EXPANDING_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW', 'RunLengthDecode', 'RL']);
+const FLATE_FILTERS = new Set(['FlateDecode', 'Fl']);
+
+/** PDF の名前の `#xx`（16 進の書き換え）を戻す。`/Fl#61teDecode` は `/FlateDecode` と同じ名前。 */
+function decodePdfName(name: string): string {
+  return name.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+}
+
+/** ストリームの辞書に書かれたフィルタの名前（順番どおり）。 */
+function streamFilters(dict: string): string[] {
+  const filters: string[] = [];
+  for (const match of dict.matchAll(/\/Filter\s*(\[[^\]]*\]|\/[^\s/[\]<>()]+)/g)) {
+    for (const name of (match[1] ?? '').matchAll(/\/([^\s/[\]<>()]+)/g)) {
+      filters.push(decodePdfName(name[1] ?? ''));
+    }
+  }
+  return filters;
+}
+
+/** zlib のデータを展開した長さを数える（出力は持たない）。`limit` を超えたらそこで止める。 */
+function inflatedLength(data: Uint8Array, limit: number): Promise<number> {
+  return new Promise((resolve) => {
+    // 末尾が欠けたデータも pdf.js は読める所まで読むので、途中までの長さを数える。
+    const inflate = createInflate({ finishFlush: zlibConstants.Z_SYNC_FLUSH });
+    let total = 0;
+    inflate.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > limit) {
+        inflate.destroy();
+        resolve(total);
+      }
+    });
+    inflate.on('end', () => resolve(total));
+    inflate.on('error', () => resolve(total));
+    inflate.on('close', () => resolve(total));
+    inflate.end(data);
+  });
+}
+
+/**
+ * FlateDecode のストリームを展開した大きさの合計が `budget` を超えるか（超えたら true）。
+ *
+ * 文書の中の `stream`〜`endstream` をすべて拾う（相互参照表は信じない。pdf.js は壊れた表でも
+ * 中身を探して読むため）。辞書は直前の `obj` から `stream` までとする。
+ * - 展開で大きくなるフィルタを 2 つ以上重ねたもの（Flate の Flate など）は、外側だけ数えても
+ *   意味が無いので、それだけで超えたことにする。
+ * - 先頭のフィルタが Flate のものは、実際に展開して長さを数える。
+ * - それ以外（暗号化された中身、LZW など）は数えない。そこは子プロセスのメモリの見張りと
+ *   時間の上限が止める。
+ */
+export async function exceedsPdfDecodeBudget(data: Uint8Array, budget = MAX_PDF_DECODED_BYTES): Promise<boolean> {
+  const text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('latin1');
+  const keyword = /stream(?:\r\n|\n|\r)/g;
+  let total = 0;
+  for (let match = keyword.exec(text); match !== null; match = keyword.exec(text)) {
+    if (match.index >= 3 && text.startsWith('end', match.index - 3)) {
+      continue;
+    }
+    const start = keyword.lastIndex;
+    const endstream = text.indexOf('endstream', start);
+    const end = endstream < 0 ? text.length : endstream;
+    const dictStart = Math.max(0, text.lastIndexOf('obj', match.index));
+    const filters = streamFilters(text.slice(dictStart, match.index));
+    const expanding = filters.filter((name) => EXPANDING_FILTERS.has(name)).length;
+    if (expanding >= 2) {
+      return true;
+    }
+    if (filters.length > 0 && FLATE_FILTERS.has(filters[0] ?? '')) {
+      total += await inflatedLength(data.subarray(start, end), budget - total);
+      if (total > budget) {
+        return true;
+      }
+    }
+    keyword.lastIndex = end;
+  }
+  return false;
+}
 
 export interface PdfExtractResult {
   text: string;
@@ -86,6 +182,9 @@ export class PdfTimeoutError extends Error {
 export async function extractPdfText(data: Uint8Array, options: PdfExtractOptions): Promise<PdfExtractResult> {
   const now = options.now ?? Date.now;
   const deadline = now() + options.timeoutMs;
+  if (await exceedsPdfDecodeBudget(data)) {
+    throw new PdfTooLargeError();
+  }
   const { getDocument } = await loadPdfjs();
   const root = pdfjsRoot();
 

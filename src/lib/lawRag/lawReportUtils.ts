@@ -224,7 +224,7 @@ export function convertCitationToExternalLink(
 
   const linkSingle = (num: number): string => {
     const ref = refMap.get(num);
-    if (ref && ref.url) {
+    if (ref?.url) {
       return `[[${num}]](${ref.url})`;
     }
     return `[${num}]`;

@@ -3,7 +3,35 @@
 # 理由（配信到達性・修正版の互換性）と再評価期日（ignoreUntil）を必ず併記する。
 # 直接修正できるものは overrides で fixed 版へ上げる方針（本ファイルには載せない）。
 
-# 現在の登録は 0 件。
+# 現在の登録は 3 件（css-what 6.2.2・ignoreUntil 2026-12-25）。
+#
+# 2026-12-11 に css-what 6.2.2 の 3 件（GHSA-2xp8-p559-r942・CVE-2026-141400／GHSA-9j36-46c5-8qff・
+# CVE-2026-141399／GHSA-4x64-245j-54h4・CVE-2026-141401。いずれも MEDIUM 5.3）を登録した。経路は
+# node-html-parser 9.0.4 → css-select 5.2.2 → css-what 6.2.2（本番の依存・添付 HTML の本文抽出）。3 件とも
+# 信頼できない CSS セレクタを parse()／stringify() に渡した時の再帰で発火する。本リポが渡すセレクタは
+# src/lib/attachments/htmlText.ts の定数（DROP_SELECTORS と 'pre'）だけで、利用者が渡せるのは HTML の本文
+# だけなので、発火の前提が成り立たない。修正版は 8.1.0。css-select 5.2.2 は css-what ^6.1.0 を求めるので、
+# overrides で上げるかは互換を確かめてから別の変更で決め、上げたら登録ごと削除する。
+#
+# 2026-12-06 に cross-spawn 7.0.6 の 3 件（GHSA-ghv9-86vm-4v8m・GHSA-m6qr-m48x-3xhh・
+# GHSA-w3gc-668g-rf8f）を削除した（期限切れを待たず、修正版へ上げて解消したため）。foreground-child 3.3.1
+# の要求範囲（^7.0.6）の中で package-lock.json を再解決し、cross-spawn を 7.0.6 → 7.1.2 にした（差分は
+# この 1 項目のみ・package.json と overrides は不変）。7.1.2 は 3 件の修正版（7.1.0／7.1.1）を含み、依存
+# （which・path-key・shebang-command）と engines（node >= 8）は 7.0.6 と同じ。解消済みの ID は残さない
+# 方針どおり、延長ではなく登録ごと削除した。
+#
+# 2026-12-06 に cross-spawn 7.0.6 の 1 件（GHSA-w3gc-668g-rf8f・CVE-2026-137197）を足した。下の 2 件と
+# 同じ勧告群で、osv-scanner が 2026-12-06 から検出するようになったもの。経路・発火条件（Windows で
+# cmd.exe 経由の起動だけ）・本番イメージに入らないことは下の 2 件と同じで、修正版は 7.1.1。
+# foreground-child の要求範囲（^7.0.6）の中で lock の cross-spawn を 7.1.2 へ上げれば 3 件とも消えるので、
+# 上げたら 3 件とも登録ごと削除する。
+#
+# 2026-12-05 に cross-spawn 7.0.6 の 2 件（GHSA-ghv9-86vm-4v8m・CVE-2026-137199／GHSA-m6qr-m48x-3xhh・
+# CVE-2026-137198）を登録した。経路は prisma 7.10.0 → @prisma/dev 0.24.17 → foreground-child 3.3.1 →
+# cross-spawn 7.0.6（devOptional）。どちらも Windows で .bat／.cmd を cmd.exe 経由で起動する時だけ発火する。
+# 本番は Linux（node alpine）で、Dockerfile は npm ci --omit=dev --omit=optional なので本番イメージに入らず、
+# 開発も Linux（WSL2）で行う。修正版は 7.1.0（同系の GHSA-w3gc-668g-rf8f は 7.1.1）。prisma の依存の更新で
+# 上がるのを待ち、上がったら登録ごと削除する。overrides で上げるかは別の変更で判断する。
 #
 # 2026-11-21 に fast-xml-parser の 1 件（GHSA-474x-hrwr-fgx4・CVE-2026-126066）を削除した（期限切れを
 # 待たず、依存ツリーから外して解消したため）。@aws-sdk/core 3.974.12 の要求範囲（^3.972.24）の中で
@@ -64,3 +92,18 @@
 # 上げ先は、スキャナが示す修正版と、こちらで確認した修正版のうち**高い方**を採る
 # （スキャナ側が低いことがあり、低い方へ上げると advisory は未解消のままスキャナだけ通る）。
 # 「安全に修正できないものだけを載せる」という本ファイルの方針どおり、解消済みの ID は残さない。
+
+[[IgnoredVulns]]
+id = "GHSA-2xp8-p559-r942"
+ignoreUntil = 2026-12-25
+reason = "css-what 6.2.2 (prod, transitive: node-html-parser 9.0.4 -> css-select 5.2.2), CVE-2026-141400, MEDIUM 5.3. Not reachable: it triggers when an untrusted CSS selector is passed to parse(). The only selectors this repo passes are constants in src/lib/attachments/htmlText.ts (DROP_SELECTORS and 'pre'); users control only the HTML body. Fixed in 8.1.0, but css-select 5.2.2 requires ^6.1.0, so an override needs a compatibility check first; remove this entry once css-what is upgraded. Triaged as monitor-only on 2026-12-11. Checked on 2026-12-11."
+
+[[IgnoredVulns]]
+id = "GHSA-9j36-46c5-8qff"
+ignoreUntil = 2026-12-25
+reason = "css-what 6.2.2 (prod, transitive: node-html-parser 9.0.4 -> css-select 5.2.2), CVE-2026-141399, MEDIUM 5.3. Not reachable: it triggers when an untrusted CSS selector is passed to stringify(). The only selectors this repo passes are constants in src/lib/attachments/htmlText.ts (DROP_SELECTORS and 'pre'); users control only the HTML body. Fixed in 8.1.0, but css-select 5.2.2 requires ^6.1.0, so an override needs a compatibility check first; remove this entry once css-what is upgraded. Triaged as monitor-only on 2026-12-11. Checked on 2026-12-11."
+
+[[IgnoredVulns]]
+id = "GHSA-4x64-245j-54h4"
+ignoreUntil = 2026-12-25
+reason = "css-what 6.2.2 (prod, transitive: node-html-parser 9.0.4 -> css-select 5.2.2), CVE-2026-141401, MEDIUM 5.3. Not reachable: it triggers when an untrusted CSS selector is parsed and written back out to a stylesheet. The only selectors this repo passes are constants in src/lib/attachments/htmlText.ts (DROP_SELECTORS and 'pre'); users control only the HTML body. Fixed in 8.1.0, but css-select 5.2.2 requires ^6.1.0, so an override needs a compatibility check first; remove this entry once css-what is upgraded. Triaged as monitor-only on 2026-12-11. Checked on 2026-12-11."

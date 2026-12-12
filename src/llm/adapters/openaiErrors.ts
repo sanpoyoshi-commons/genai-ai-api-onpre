@@ -1,4 +1,4 @@
-import { APIConnectionError, APIConnectionTimeoutError, APIError } from 'openai';
+import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError } from 'openai';
 import { LLMError, type LLMErrorCode } from '../errors.js';
 
 /**
@@ -11,6 +11,10 @@ import { LLMError, type LLMErrorCode } from '../errors.js';
 export function toLLMError(err: unknown, backend: string, requestId?: string): LLMError {
   if (err instanceof LLMError) {
     return err;
+  }
+  // APIUserAbortError は APIError の派生なので、APIError より先に見る。
+  if (err instanceof APIUserAbortError) {
+    return new LLMError({ code: 'ABORTED', backend, message: '呼び出し側が要求を中断しました', cause: err, requestId });
   }
   if (err instanceof APIConnectionTimeoutError) {
     return new LLMError({ code: 'TIMEOUT', backend, message: err.message, retryable: true, cause: err, requestId });

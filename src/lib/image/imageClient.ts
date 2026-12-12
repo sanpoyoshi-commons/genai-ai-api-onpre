@@ -12,6 +12,8 @@ export interface ImageGenerateInput {
   model: string;
   /** 画像生成パラメータ（バックエンドへ素通し）。 */
   params: Record<string, unknown>;
+  /** 利用者が接続を切ったときなどの中断（任意）。abort されたらバックエンドのジョブを取り消しにいく。 */
+  signal?: AbortSignal;
 }
 
 export interface ImageClient {

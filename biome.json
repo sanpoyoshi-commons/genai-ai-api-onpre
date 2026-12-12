@@ -3,10 +3,22 @@
   "files": {
     "includes": [
       "src/**/*.ts",
+      "!src/generated",
       "tests/**/*.ts",
       "biome.json"
     ]
   },
+  "overrides": [
+    {
+      "includes": ["src/**", "tests/**"],
+      "formatter": {
+        "enabled": false
+      },
+      "assist": {
+        "enabled": false
+      }
+    }
+  ],
   "formatter": {
     "enabled": true,
     "indentStyle": "space",

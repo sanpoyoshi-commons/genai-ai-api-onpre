@@ -17,11 +17,25 @@ import { inflateRawSync } from 'node:zlib';
  *
  * 残る限界：ここで展開した結果と、解析ライブラリ（`jszip`／`unzipper-esm`／`fflate`）が実際に展開する
  * 量が一致する保証は無い。3つとも展開後の大きさに上限を持たない【事実：同梱ソース】ので、
- * 入口の `ATTACHMENT_MAX_BYTES`（5MiB）と1件あたりの解析時間の上限が最後の砦であることは変わらない。
+ * 最後の砦は、解析を動かす子プロセスのメモリの上限と、1件あたりの解析時間の上限（超えたら子プロセスを
+ * 止める）である（`isolatedParse.ts`）。
  */
 
 /** 展開後サイズの合計の上限。 */
 export const MAX_ZIP_TOTAL_UNCOMPRESSED = 100 * 1024 * 1024;
+/**
+ * 本文の XML（docx の `word/document.xml`、xlsx の `xl/worksheets/*.xml`）1 つあたりの展開後サイズの上限。
+ *
+ * 解析器はこれらの XML を丸ごと木やセルの表にするので、メモリは XML の大きさの何十〜何百倍になる
+ * （実測：段落を細かく刻んだ docx で XML 1MiB あたり 230〜275MiB）。合計の上限（100MiB）だけでは
+ * 足りないので、本文の XML には別に上限を置く。普通の文書の本文なら 16MiB で数百万字になり、
+ * 取り込みの文字数の上限より十分大きい。超えたものは解析の前に `too_large` にする
+ * （最後の砦は解析する子プロセスのメモリの上限）。
+ */
+export const MAX_ZIP_PART_UNCOMPRESSED = 16 * 1024 * 1024;
+/** `MAX_ZIP_PART_UNCOMPRESSED` を当てるエントリ（大文字小文字は区別しない）。 */
+const LIMITED_PART = /^(?:word\/document\.xml|xl\/worksheets\/[^/]+\.xml)$/i;
+
 /** エントリ数の上限。 */
 export const MAX_ZIP_ENTRIES = 10000;
 /**
@@ -64,6 +78,8 @@ function findEocd(bytes: Uint8Array): number | undefined {
 }
 
 interface CentralEntry {
+  /** エントリ名（中央ディレクトリの値。UTF-8 として読む）。 */
+  name: string;
   /** ローカルヘッダの位置。 */
   offset: number;
   method: number;
@@ -109,7 +125,12 @@ function readCentralDirectory(bytes: Uint8Array): { entries: CentralEntry[]; cen
     if (compressedSize === ZIP64_SENTINEL || declaredUncompressed === ZIP64_SENTINEL || offset === ZIP64_SENTINEL) {
       return undefined;
     }
-    entries.push({ offset, method, flags, compressedSize, declaredUncompressed });
+    const nameLength = le16(bytes, at + 28);
+    if (at + 46 + nameLength > bytes.length) {
+      return undefined;
+    }
+    const name = Buffer.from(bytes.buffer, bytes.byteOffset + at + 46, nameLength).toString('utf8');
+    entries.push({ name, offset, method, flags, compressedSize, declaredUncompressed });
     at += 46 + le16(bytes, at + 28) + le16(bytes, at + 30) + le16(bytes, at + 32);
   }
   return { entries, centralOffset };
@@ -170,7 +191,11 @@ export function checkZip(bytes: Uint8Array): ZipVerdict {
       return { ok: false, reason: 'unreadable' };
     }
 
+    const partLimit = LIMITED_PART.test(entry.name) ? MAX_ZIP_PART_UNCOMPRESSED : Number.POSITIVE_INFINITY;
     if (entry.method === METHOD_STORED) {
+      if (entry.compressedSize > partLimit) {
+        return { ok: false, reason: 'too_large' };
+      }
       total += entry.compressedSize;
     } else {
       if (remaining <= 0) {
@@ -178,7 +203,9 @@ export function checkZip(bytes: Uint8Array): ZipVerdict {
       }
       try {
         // 予算を超えた時点で Node が ERR_BUFFER_TOO_LARGE を投げる（最後まで展開しない）。
-        const out = inflateRawSync(bytes.subarray(dataStart, dataEnd), { maxOutputLength: remaining });
+        const out = inflateRawSync(bytes.subarray(dataStart, dataEnd), {
+          maxOutputLength: Math.min(remaining, partLimit),
+        });
         total += out.byteLength;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -200,4 +227,50 @@ export function checkZip(bytes: Uint8Array): ZipVerdict {
   }
 
   return { ok: true, uncompressed: total };
+}
+
+/** zip のエントリの名前と展開した中身。 */
+export interface ZipPart {
+  name: string;
+  data: Buffer;
+}
+
+/**
+ * 名前が `match` に合うエントリを展開して返す。**`checkZip` を通った zip にだけ使う**
+ * （展開後の大きさの上限は `checkZip` が確かめ済みという前提。ここでも合計の上限で止める）。
+ * 読めないエントリ（壊れたデータ・未対応の方式）は飛ばす。
+ */
+export function readZipParts(bytes: Uint8Array, match: (name: string) => boolean): ZipPart[] {
+  const central = readCentralDirectory(bytes);
+  if (!central) {
+    return [];
+  }
+  const parts: ZipPart[] = [];
+  let remaining = MAX_ZIP_TOTAL_UNCOMPRESSED;
+  for (const entry of central.entries) {
+    if (!match(entry.name) || entry.offset + 30 > bytes.length) {
+      continue;
+    }
+    const dataStart = entry.offset + 30 + le16(bytes, entry.offset + 26) + le16(bytes, entry.offset + 28);
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataEnd > bytes.length || remaining <= 0) {
+      continue;
+    }
+    const raw = bytes.subarray(dataStart, dataEnd);
+    try {
+      const data =
+        entry.method === METHOD_STORED
+          ? Buffer.from(raw)
+          : entry.method === METHOD_DEFLATE
+            ? inflateRawSync(raw, { maxOutputLength: remaining })
+            : undefined;
+      if (data) {
+        remaining -= data.byteLength;
+        parts.push({ name: entry.name, data });
+      }
+    } catch {
+      // 読めないエントリは飛ばす（判定は呼び出し側の解析器に任せる）。
+    }
+  }
+  return parts;
 }

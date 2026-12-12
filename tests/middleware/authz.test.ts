@@ -30,7 +30,7 @@ test('層2：SystemAdmin は lookup を呼ばず通過', async () => {
   assert.equal(called, false);
 });
 
-test('層2：TeamAdmin グループ AND DB isAdmin=true で通過', async () => {
+test('層2：DB isAdmin=true で通過', async () => {
   const lookup = async (teamId: string, userId: string) => {
     assert.equal(teamId, 'team-1');
     assert.equal(userId, 'u-1');
@@ -39,7 +39,12 @@ test('層2：TeamAdmin グループ AND DB isAdmin=true で通過', async () => 
   await assert.doesNotReject(() => assertTeamAdminOrSystemAdmin(auth([TEAM_ADMIN_GROUP]), 'team-1', lookup));
 });
 
-test('層2：TeamAdmin グループでも DB isAdmin=false は 403（AND 条件）', async () => {
+test('層2：TeamAdmin グループを持たなくても DB isAdmin=true なら通過（realm 全体のグループに依存しない）', async () => {
+  const lookup = async () => ({ isAdmin: true });
+  await assert.doesNotReject(() => assertTeamAdminOrSystemAdmin(auth([USER_GROUP]), 'team-1', lookup));
+});
+
+test('層2：TeamAdmin グループを持っていても DB isAdmin=false は 403', async () => {
   const lookup = async () => ({ isAdmin: false });
   await assert.rejects(
     () => assertTeamAdminOrSystemAdmin(auth([TEAM_ADMIN_GROUP]), 'team-1', lookup),
@@ -47,7 +52,7 @@ test('層2：TeamAdmin グループでも DB isAdmin=false は 403（AND 条件�
   );
 });
 
-test('層2：TeamAdmin グループでも DB に不在は 403', async () => {
+test('層2：TeamAdmin グループを持っていても DB に不在は 403', async () => {
   const lookup = async () => null;
   await assert.rejects(
     () => assertTeamAdminOrSystemAdmin(auth([TEAM_ADMIN_GROUP]), 'team-1', lookup),
@@ -55,15 +60,3 @@ test('層2：TeamAdmin グループでも DB に不在は 403', async () => {
   );
 });
 
-test('層2：TeamAdmin グループ非保有は lookup を呼ばず 403', async () => {
-  let called = false;
-  const lookup = async () => {
-    called = true;
-    return { isAdmin: true };
-  };
-  await assert.rejects(
-    () => assertTeamAdminOrSystemAdmin(auth([USER_GROUP]), 'team-1', lookup),
-    (err: unknown) => err instanceof ApiError && err.status === 403,
-  );
-  assert.equal(called, false);
-});

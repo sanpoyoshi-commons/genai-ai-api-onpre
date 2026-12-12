@@ -5,6 +5,7 @@ import express from 'express';
 import { type CryptoKey, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../../src/app.js';
 import { createApiHandler } from '../../src/lib/http/createApiHandler.js';
+import { currentUserId } from '../../src/middleware/requestContext.js';
 import { createRequireAuth } from '../../src/middleware/requireAuth.js';
 
 const ISSUER = 'https://localhost/auth/realms/genai-realm';
@@ -52,6 +53,13 @@ before(async () => {
       body: { userId: auth.userId, groups: auth.groups, email: auth.email },
     })),
   );
+  apiRouter.post('/echo', (req, res) => {
+    res.status(200).json({ body: req.body });
+  });
+  // 要求の文脈に入った利用者（使用量の記録などが読む）。
+  apiRouter.get('/context-user', (_req, res) => {
+    res.status(200).json({ userId: currentUserId() ?? null });
+  });
 
   const app = createApp({
     apiGate: createRequireAuth(pair.publicKey, { issuer: ISSUER, audience: AUDIENCE }),
@@ -119,10 +127,45 @@ test('期限切れトークンは 401', async () => {
   assert.equal(res.status, 401);
 });
 
+test('Authorization ヘッダ無しの POST は本文を解析する前に 401', async (t) => {
+  const parse = t.mock.method(JSON, 'parse');
+  // 壊れた JSON。先に解析されると 400 になる。
+  const res = await fetch(`${baseUrl}/api/echo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"a":',
+  });
+  assert.equal(res.status, 401);
+  assert.equal(parse.mock.callCount(), 0);
+  parse.mock.restore();
+  await res.arrayBuffer();
+});
+
+test('有効なトークンの POST は本文が解析される', async (t) => {
+  const token = await mint();
+  const parse = t.mock.method(JSON, 'parse');
+  const res = await fetch(`${baseUrl}/api/echo`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ a: 1 }),
+  });
+  assert.equal(res.status, 200);
+  assert.ok(parse.mock.callCount() >= 1);
+  parse.mock.restore();
+  assert.deepEqual(await res.json(), { body: { a: 1 } });
+});
+
 test('X-Request-ID は受信ヘッダを尊重してエコーされる', async () => {
   const token = await mint();
   const res = await fetch(`${baseUrl}/api/whoami`, {
     headers: { authorization: `Bearer ${token}`, 'x-request-id': 'fixed-req-id-001' },
   });
   assert.equal(res.headers.get('x-request-id'), 'fixed-req-id-001');
+});
+
+test('認証を通った利用者が要求の文脈に入る（使用量の記録が読む）', async () => {
+  const token = await mint({ sub: 'u-ctx' });
+  const res = await fetch(`${baseUrl}/api/context-user`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { userId: 'u-ctx' });
 });

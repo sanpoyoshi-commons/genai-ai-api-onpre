@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { after, before, beforeEach, test } from 'node:test';
+import { Writable } from 'node:stream';
+import { after, before, beforeEach, mock, test } from 'node:test';
 import express from 'express';
+import pino from 'pino';
 import type { AuthContext } from '../../../src/lib/auth/context.js';
 import { USER_GROUP } from '../../../src/lib/auth/groups.js';
 import { errorHandler } from '../../../src/lib/http/createApiHandler.js';
@@ -10,6 +12,7 @@ import { JudgeError } from '../../../src/lib/judge/errors.js';
 import { JudgeService } from '../../../src/lib/judge/judgeService.js';
 import type { JudgeLlmClient, JudgeLlmResult } from '../../../src/lib/judge/ollamaNativeClient.js';
 import type { JudgePrompt } from '../../../src/lib/judge/prompt.js';
+import { logger } from '../../../src/lib/logger.js';
 import { requestContext } from '../../../src/middleware/requestContext.js';
 import { createJudgeRouter } from '../../../src/routes/judge/index.js';
 
@@ -225,12 +228,18 @@ test('候補が全部圏外なら 502（一様分布で埋めない）', async (
 
 test('ログに state 本文と確率値を出さない', async () => {
   const marker = 'ログ流出検知用マーカー文字列';
+  // pino は既定で fd 1 へ直接書く（process.stdout.write を通らない）ので、stdout を差し替えても
+  // 何も捕まらない。requestContext がリクエストごとに作る child logger を、メモリへ書く pino に
+  // 差し替えて捕まえる。level は trace にして、本番では出ない debug 以下の行も検査に含める。
   const captured: string[] = [];
-  const original = process.stdout.write.bind(process.stdout);
-  process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
-    captured.push(String(chunk));
-    return (original as (...args: unknown[]) => boolean)(chunk, ...rest);
-  }) as typeof process.stdout.write;
+  const sink = new Writable({
+    write(chunk, _encoding, callback) {
+      captured.push(String(chunk));
+      callback();
+    },
+  });
+  const captureLogger = pino({ level: 'trace' }, sink);
+  const childMock = mock.method(logger, 'child', (bindings: Record<string, unknown>) => captureLogger.child(bindings));
 
   try {
     const res = await judge({
@@ -239,9 +248,11 @@ test('ログに state 本文と確率値を出さない', async () => {
     });
     assert.equal(res.status, 200);
   } finally {
-    process.stdout.write = original;
+    childMock.mock.restore();
   }
 
+  // 差し替えたロガーが実際にリクエストで使われたこと（使われていなければ、この検査は何も見ていない）。
+  assert.ok(childMock.mock.callCount() >= 1, 'リクエストのロガーを捕まえられていない');
   const logs = captured.join('');
   assert.ok(!logs.includes(marker), 'state 本文がログに出ている');
   assert.ok(!logs.includes('probabilities'), '確率値がログに出ている');

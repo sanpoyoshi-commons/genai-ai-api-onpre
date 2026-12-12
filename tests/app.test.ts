@@ -30,14 +30,13 @@ after(() => {
 });
 
 test('Content-Encoding: gzip の JSON 本文は展開せずに拒む（プロセスは生きたまま）', async () => {
-  const res = await fetch(`${baseUrl}/health`, {
+  const res = await fetch(`${baseUrl}/api/echo`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' },
     body: gzipSync(JSON.stringify({ a: 1 })),
   });
-  // 展開して解析まで進むと、ルートが無いので 404 になる。その手前で拒まれていること。
+  // 展開して解析まで進むと、echo が 200 を返す。その手前で拒まれていること。
   assert.notEqual(res.status, 200);
-  assert.notEqual(res.status, 404);
   await res.arrayBuffer();
 
   const health = await fetch(`${baseUrl}/health`);

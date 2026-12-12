@@ -11,8 +11,12 @@ import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
  * 状態確認の結果で status / outputs を書き戻す（DB 設計の status 遷移・非正規化スナップショット）。
  *
  * 入力（inputs）退避：base64 ファイル等で巨大化しうる inputs は、閾値超で SeaweedFS へ退避し DB 行には
- * マーカ参照（{ __inputsRef: "s3://..." }）のみ残す（行肥大の抑止。出力 artifacts 退避と対称）。読取系
- * （findExecution / findByKey / listByScope）で透過的に復元する。storage 未注入時は退避せず素通し（後方互換）。
+ * マーカ参照（{ __inputsRef: "s3://..." }）のみ残す（行肥大の抑止。出力 artifacts 退避と対称）。1 件ずつ読む
+ * 読取系（findExecution / findByKey）で透過的に復元する。storage 未注入時は退避せず素通し（後方互換）。
+ *
+ * 一覧（listByScope）では復元しない。1 ページ最大 100 件それぞれが JSON 本文の上限近くまでありうるため、
+ * まとめて読むと 1 回の GET でプロセスのメモリを使い切りうる。一覧では退避した inputs を空のオブジェクトにし、
+ * inputsOffloaded: true を付けて返す。入力が要る呼び出し側は、その行だけ単件取得（findByKey）で読む。
  *
  * 復元の範囲：閾値以下の inputs は利用者が送った値がそのまま DB に入るため、退避マーカの形をした値も保存され
  * うる。復元はその履歴行自身の退避先（退避バケット＋その行の team / exApp / user で作ったキー）に限り、
@@ -21,6 +25,11 @@ import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
 
 /** inputs を退避する閾値（バイト）。これを超える inputs はストレージへ退避する。 */
 const INPUTS_OFFLOAD_THRESHOLD_BYTES = 10_240;
+/**
+ * 退避した inputs を読み戻すときの大きさの上限（48MiB）。inputs はリクエスト本文から来るので、
+ * 本文の上限（API_JSON_BODY_LIMIT の既定 48mb）を超えることは無い。読み戻しで丸ごとメモリに載せる前に効かせる。
+ */
+const OFFLOADED_INPUTS_MAX_BYTES = 50_331_648;
 
 /** DB の inputs 列に格納する退避マーカ。 */
 interface OffloadedInputsRef {
@@ -41,6 +50,11 @@ const OFFLOADED_INPUTS_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 function parseStorageUrl(url: string): { bucket: string; key: string } | null {
   const m = /^s3:\/\/(?<bucket>[^/]+)\/(?<key>.+)$/.exec(url);
   return m?.groups?.bucket && m.groups.key ? { bucket: m.groups.bucket, key: m.groups.key } : null;
+}
+
+/** outputs を JSON 列へ書く値にする。不在は JSON null。 */
+function toOutputsJson(outputs: unknown): Prisma.InputJsonValue | typeof Prisma.JsonNull {
+  return outputs === null || outputs === undefined ? Prisma.JsonNull : (outputs as Prisma.InputJsonValue);
 }
 
 /** 履歴行の複合キー（team_id / ex_app_id / user_id / created_date）。 */
@@ -88,6 +102,8 @@ export interface HistoryRecord {
   inputs: unknown;
   outputs: unknown;
   status: string;
+  /** 一覧で、退避した inputs を読まずに空にしたとき true（単件取得では付かない）。 */
+  inputsOffloaded?: true;
 }
 
 const historySelect = {
@@ -154,13 +170,12 @@ export class InvokeHistoryRepository {
   }
 
   /**
-   * 退避マーカなら復元、そうでなければ素通し。復元はその行自身の退避先を指すマーカだけに限る（他者の
-   * オブジェクトを読まないため）。storage 未注入・不正 URL・他の退避先を指す場合は、保存された値を
-   * そのまま返す（利用者自身が送った値なので、他者のデータは出ない）。
+   * inputs がその行自身の退避先を指すマーカなら、その bucket / key を返す。マーカでない・storage 未注入・
+   * 不正 URL・他の退避先を指す場合は null（他の退避先を指す場合は警告を記録する）。
    */
-  private async rehydrateInputs(inputs: unknown, owner: InputsOwner): Promise<unknown> {
+  private ownOffloadTarget(inputs: unknown, owner: InputsOwner): { bucket: string; key: string } | null {
     if (!isOffloadedInputsRef(inputs) || !this.storage) {
-      return inputs;
+      return null;
     }
     const parsed = parseStorageUrl(inputs.__inputsRef);
     if (!parsed || !this.pointsAtOwnOffload(parsed, owner)) {
@@ -173,10 +188,34 @@ export class InvokeHistoryRepository {
         },
         'stored inputs marker does not point at the history own offload key; returning the stored value as is',
       );
+      return null;
+    }
+    return parsed;
+  }
+
+  /**
+   * 退避マーカなら復元、そうでなければ素通し。復元はその行自身の退避先を指すマーカだけに限る（他者の
+   * オブジェクトを読まないため）。storage 未注入・不正 URL・他の退避先を指す場合は、保存された値を
+   * そのまま返す（利用者自身が送った値なので、他者のデータは出ない）。
+   */
+  private async rehydrateInputs(inputs: unknown, owner: InputsOwner): Promise<unknown> {
+    const target = this.ownOffloadTarget(inputs, owner);
+    if (!target || !this.storage) {
       return inputs;
     }
-    const bytes = await this.storage.getObject(parsed.bucket, parsed.key);
+    const bytes = await this.storage.getObject(target.bucket, target.key, OFFLOADED_INPUTS_MAX_BYTES);
     return JSON.parse(Buffer.from(bytes).toString('utf8'));
+  }
+
+  /**
+   * 一覧用：その行自身の退避先を指すマーカなら、ストレージを読まずに inputs を空にして inputsOffloaded を付ける。
+   * それ以外（インラインの inputs・他の退避先を指すマーカ）は単件取得と同じく保存された値をそのまま返す。
+   */
+  private withoutOffloadedInputs<T extends InputsOwner & { inputs: unknown }>(row: T): T & { inputsOffloaded?: true } {
+    if (!this.ownOffloadTarget(row.inputs, row)) {
+      return row;
+    }
+    return { ...row, inputs: {}, inputsOffloaded: true };
   }
 
   /**
@@ -202,15 +241,28 @@ export class InvokeHistoryRepository {
     });
   }
 
-  /** 状態確認の結果で status / outputs を更新する（worker から呼ばれる）。outputs 不在は JSON null。 */
-  async updateResult(key: HistoryKey, status: HistoryStatus, outputs: unknown): Promise<void> {
-    await this.prisma.invokeExAppHistory.update({
-      where: { teamId_exAppId_userId_createdDate: key },
-      data: {
-        status,
-        outputs: outputs === null || outputs === undefined ? Prisma.JsonNull : (outputs as Prisma.InputJsonValue),
-      },
+  /**
+   * 状態確認の結果で status / outputs を更新する（worker から呼ばれる）。outputs 不在は JSON null。
+   * 行が無い（本人の削除・TTL で消えた）ときは例外にせず false を返す。worker はそれをジョブの終わりとして扱う。
+   */
+  async updateResult(key: HistoryKey, status: HistoryStatus, outputs: unknown): Promise<boolean> {
+    const r = await this.prisma.invokeExAppHistory.updateMany({
+      where: key,
+      data: { status, outputs: toOutputsJson(outputs) },
     });
+    return r.count > 0;
+  }
+
+  /**
+   * まだ running の履歴だけを error にする（worker が受信回数の上限でジョブを打ち切るとき）。完了済みの結果は
+   * 上書きしない。更新した行が無ければ false（行が無い・すでに完了している）。
+   */
+  async failIfRunning(key: HistoryKey, outputs: unknown): Promise<boolean> {
+    const r = await this.prisma.invokeExAppHistory.updateMany({
+      where: { ...key, status: 'running' },
+      data: { status: 'error', outputs: toOutputsJson(outputs) },
+    });
+    return r.count > 0;
   }
 
   /**
@@ -245,7 +297,8 @@ export class InvokeHistoryRepository {
 
   /**
    * 履歴一覧（listInvokeExAppHistories #42）。本人 userId スコープ・新しい順。カーソルは前ページ末尾の createdDate
-   * （ms 文字列）。ハンドラが base64 で不透明化する。0 件は空配列。
+   * （ms 文字列）。ハンドラが base64 で不透明化する。0 件は空配列。退避した inputs はストレージから読まず、
+   * 空にして inputsOffloaded: true を付ける（読むのは単件取得だけ）。
    */
   async listByScope(
     teamId: string,
@@ -274,7 +327,7 @@ export class InvokeHistoryRepository {
     });
     const hasMore = rows.length > HISTORY_PAGE_SIZE;
     const page = hasMore ? rows.slice(0, HISTORY_PAGE_SIZE) : rows;
-    const data = await Promise.all(page.map(async (r) => ({ ...r, inputs: await this.rehydrateInputs(r.inputs, r) })));
+    const data: HistoryRecord[] = page.map((r) => this.withoutOffloadedInputs(r));
     const last = data[data.length - 1];
     const nextCursor = hasMore && last ? String(last.createdDate.getTime()) : undefined;
     return { data, nextCursor };

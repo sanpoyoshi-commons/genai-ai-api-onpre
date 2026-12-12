@@ -6,7 +6,8 @@ import type { IdpClient, IdpGroup, IdpUser } from './idpClient.js';
  * 実 Keycloak Admin REST アダプタ。
  *
  * サービスアカウント client（client_credentials）で管理トークンを取得し、Admin REST で上流 Cognito API を置換する：
- * findUserByEmail＝GET users?email=&exact=true、addUserToGroup＝PUT users/{id}/groups/{gid}、removeUserFromGroup＝
+ * findUserByEmail＝GET users?email=&exact=true（返ったメールが要求と大小無視で完全一致する 1 件だけを採用。
+ * 設定で必須にしたときは emailVerified=true も要求）、addUserToGroup＝PUT users/{id}/groups/{gid}、removeUserFromGroup＝
  * DELETE 同（いずれも冪等）。group は名前→id を解決してキャッシュする。401 は 1 度だけトークン再取得して再試行する。
  * 設定（KEYCLOAK_ADMIN_*）は lazy 読取＝未配線時は使用時に例外（teams CRUD 500、seam 未配線と同挙動）。
  * fetch は注入可能（unit はモック注入）。realm は設計に追従（api が契約・groups.ts 定数＝Group 名 1:1）。
@@ -52,12 +53,23 @@ export class KeycloakIdpClient implements IdpClient {
     if (!res.ok) {
       throw new Error(`Keycloak findUserByEmail failed: ${res.status}`);
     }
-    const users = (await res.json()) as Array<{ id?: string; email?: string }>;
-    const user = users.find((u) => typeof u.id === 'string');
-    if (!user?.id) {
+    const users = (await res.json()) as Array<{ id?: string; email?: string; emailVerified?: boolean }>;
+    // 検索の一致を信用しない：保存されたメールが要求と（大小無視で）完全一致する利用者だけを採用する。
+    // 別のメール・メールなしの利用者は無視し、一致が複数（曖昧）なら 1 件を選ばず不在として扱う。
+    const wanted = email.toLowerCase();
+    const matches = users.filter(
+      (u): u is { id: string; email: string; emailVerified?: boolean } =>
+        typeof u.id === 'string' && typeof u.email === 'string' && u.email.toLowerCase() === wanted,
+    );
+    const [user] = matches;
+    if (!user || matches.length !== 1) {
       return null;
     }
-    return { userId: user.id, email: user.email ?? email };
+    // 設定で必須にしたときは、メールの確認が済んだ利用者だけを採用する（loadKeycloakAdminConfig の説明を参照）。
+    if (this.cfg().requireEmailVerified && user.emailVerified !== true) {
+      return null;
+    }
+    return { userId: user.id, email: user.email };
   }
 
   async addUserToGroup(userId: string, group: IdpGroup): Promise<void> {

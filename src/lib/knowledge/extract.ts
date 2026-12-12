@@ -7,7 +7,7 @@ import {
   extractTextFromBytes,
   XLSX_MEDIA_TYPE,
 } from '../attachments/extractText.js';
-import type { KnowledgeLimits } from './config.js';
+import { KNOWLEDGE_PARSE_HEAP_MB, type KnowledgeLimits } from './config.js';
 
 /**
  * ナレッジ集へ投入する原本から、抽出テキスト（と記録する形式）を作る層。
@@ -178,6 +178,7 @@ export async function extractKnowledgeText(
       // 上限を超えたことを見分けるため 1 文字だけ余らせて読む。
       maxChars: limits.maxChars + 1,
       parseTimeoutMs: limits.parseTimeoutMs,
+      maxHeapMb: KNOWLEDGE_PARSE_HEAP_MB,
     },
     { now },
   );

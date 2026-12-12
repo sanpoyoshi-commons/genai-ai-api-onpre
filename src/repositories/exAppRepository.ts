@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getPrisma } from '../lib/db.js';
 import type { ExAppConfigPayload, ExAppRecord } from '../lib/serialize/team.js';
-import { Prisma, type PrismaClient } from '../generated/prisma/client.js';
+import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import type { ExAppStatus } from '../types/genaiWeb.js';
 
 /**

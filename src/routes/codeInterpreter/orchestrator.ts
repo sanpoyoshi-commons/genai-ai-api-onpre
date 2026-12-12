@@ -49,7 +49,7 @@ export async function orchestrate(input: OrchestrateInput): Promise<OrchestrateR
 
   let lastStderr = '';
   for (let attempt = 1; attempt <= config.maxAttempts; attempt++) {
-    const raw = await llm.generate({ model, messages, requestId });
+    const raw = await llm.generate({ model, messages, requestId, useCase: 'code_interpreter' });
     const code = extractCode(raw);
     const result = await sandbox.execute({ code, files, timeoutMs: config.execTimeoutMs, requestId });
 

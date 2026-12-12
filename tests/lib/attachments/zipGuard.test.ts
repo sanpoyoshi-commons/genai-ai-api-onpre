@@ -6,7 +6,9 @@ import {
   checkZip,
   inspectZip,
   MAX_ZIP_ENTRIES,
+  MAX_ZIP_PART_UNCOMPRESSED,
   MAX_ZIP_TOTAL_UNCOMPRESSED,
+  readZipParts,
 } from '../../../src/lib/attachments/zipGuard.js';
 import { buildZip } from './zipBuilder.js';
 
@@ -121,4 +123,39 @@ test('inspectZip: 中央ディレクトリの位置が壊れていれば読め�
 test('上限の定数は意図した値', () => {
   assert.equal(MAX_ZIP_TOTAL_UNCOMPRESSED, 100 * 1024 * 1024);
   assert.equal(MAX_ZIP_ENTRIES, 10000);
+  assert.equal(MAX_ZIP_PART_UNCOMPRESSED, 16 * 1024 * 1024);
+});
+
+
+test('checkZip: 本文の XML は 1 つあたりの上限を超えたら too_large（合計の上限より手前で止める）', () => {
+  const big = Buffer.alloc(MAX_ZIP_PART_UNCOMPRESSED + 1, 0x61);
+  for (const name of ['word/document.xml', 'xl/worksheets/sheet1.xml', 'XL/Worksheets/Sheet2.XML']) {
+    for (const deflate of [true, false]) {
+      const zip = buildZip([{ name, content: big, deflate }]);
+      assert.deepEqual(checkZip(zip), { ok: false, reason: 'too_large' }, `${name} deflate=${deflate}`);
+    }
+  }
+});
+
+test('checkZip: 本文でない XML は 1 つあたりの上限に掛けない（合計の上限だけ）', () => {
+  const zip = buildZip([
+    { name: 'xl/sharedStrings.xml', content: Buffer.alloc(MAX_ZIP_PART_UNCOMPRESSED + 1, 0x61), deflate: true },
+  ]);
+  assert.equal(checkZip(zip).ok, true);
+});
+
+test('readZipParts: 名前が合うエントリだけを展開して返す', () => {
+  const zip = buildZip([
+    { name: 'a.xml', content: Buffer.from('<a/>'), deflate: true },
+    { name: 'b.bin', content: Buffer.from('bin'), deflate: false },
+    { name: 'c.xml', content: Buffer.from('<c/>'), deflate: false },
+  ]);
+  const parts = readZipParts(zip, (name) => name.endsWith('.xml'));
+  assert.deepEqual(
+    parts.map((part) => [part.name, part.data.toString()]),
+    [
+      ['a.xml', '<a/>'],
+      ['c.xml', '<c/>'],
+    ],
+  );
 });

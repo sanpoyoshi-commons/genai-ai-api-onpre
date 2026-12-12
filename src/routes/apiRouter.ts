@@ -11,6 +11,7 @@ import { RerankAbstractionClient } from '../lib/llm/rerankAbstractionClient.js';
 import { loadJudgeConfig } from '../lib/judge/config.js';
 import { loadKnowledgeLimits } from '../lib/knowledge/config.js';
 import { JudgeService } from '../lib/judge/judgeService.js';
+import { loadExAppExecConfig, toEndpointPolicy } from '../lib/exapp/config.js';
 import { OllamaNativeClient } from '../lib/judge/ollamaNativeClient.js';
 import { loadRagConfig } from '../lib/rag/config.js';
 import { RagService } from '../lib/rag/ragService.js';
@@ -43,6 +44,11 @@ import { createImageRouter } from './image/index.js';
 import { createInvokeHistoriesRouter } from './invokeHistories/index.js';
 import { createPredictRouter } from './predict/index.js';
 import { createJudgeRouter } from './judge/index.js';
+import { createUsageRouter } from './usage/index.js';
+import { UsageRecordingJudgeClient } from '../lib/judge/usageRecordingClient.js';
+import { loadLlmUsageConfig } from '../lib/llm/usage/config.js';
+import { LlmUsageTracker } from '../lib/llm/usage/tracker.js';
+import { LlmUsageRepository } from '../repositories/llmUsageRepository.js';
 import { createLawRagRouter } from './lawRag/index.js';
 import { createRagRouter } from './rag/index.js';
 import { createSystemContextsRouter } from './systemContexts/index.js';
@@ -78,7 +84,11 @@ export function createApiRouterFromEnv(): Router {
   // worker に閉じ、api 側クライアントは状態ストアの起票（QUEUED）と読み出しだけを担う。
   const idp = new KeycloakIdpClient();
   const apiKeys = new PostgresApiKeyStore();
-  const llm = new LlmAbstractionClient();
+  // 使用量の記録と cloud の予算上限。設定（価格表・予算・時間帯）が読めない時は起動を止める。
+  const llmUsageConfig = loadLlmUsageConfig();
+  const llmUsage = new LlmUsageRepository();
+  const llmUsageTracker = new LlmUsageTracker(llmUsage, llmUsageConfig);
+  const llm = new LlmAbstractionClient(undefined, undefined, llmUsageTracker);
   // RAG。embedding は TEI/ruri（EmbeddingClient seam）、検索は
   // pgvector + pg_bigm + RRF（RagRepository raw SQL）、回答生成は上の llm を流用（retrieve-and-generate）。
   // rerank は TEI ネイティブ /rerank（RerankClient seam）。常に注入し、有効化は
@@ -106,11 +116,14 @@ export function createApiRouterFromEnv(): Router {
   // （未設定なら judge ルートだけ 503＝他機能は壊さない）。
   const judgeConfig = loadJudgeConfig();
   const judge = new JudgeService(
-    new OllamaNativeClient({
-      baseUrl: judgeConfig.baseUrl,
-      attemptTimeoutMs: judgeConfig.attemptTimeoutMs,
-      maxRetryWaitMs: judgeConfig.maxRetryWaitMs,
-    }),
+    new UsageRecordingJudgeClient(
+      new OllamaNativeClient({
+        baseUrl: judgeConfig.baseUrl,
+        attemptTimeoutMs: judgeConfig.attemptTimeoutMs,
+        maxRetryWaitMs: judgeConfig.maxRetryWaitMs,
+      }),
+      llmUsageTracker,
+    ),
     judgeConfig,
   );
   const image = new SdcppImageClient();
@@ -178,6 +191,9 @@ export function createApiRouterFromEnv(): Router {
   // judge リソース群（-onpre 新規、1 トークン目の確率分布による判定）。
   router.use(createJudgeRouter({ judge }));
 
+  // 本人の LLM の使用量の集計（日別・モデル別・use_case 別）。
+  router.use(createUsageRouter({ usage: llmUsage, timeZone: llmUsageConfig.timeZone }));
+
   // codeInterpreter リソース群（源内独自 IF・CSV/Excel→pandas→matplotlib を NsJail サンドボックスで実行）。
   router.use(createCodeInterpreterRouter({ llm, sandbox, config: codeInterpreterConfig }));
 
@@ -191,7 +207,9 @@ export function createApiRouterFromEnv(): Router {
   router.use(createTranscribeRouter({ transcription, storage, buckets }));
 
   // teams リソース群（認可2層＋共通チーム特例）。
-  router.use(createTeamsRouter({ teams, teamUsers, exApps, histories, idp, apiKeys }));
+  // 宛先の検査は worker（呼び出しの直前）と同じ設定で、登録・更新・複製の時にも行う。
+  const endpointPolicy = toEndpointPolicy(loadExAppExecConfig());
+  router.use(createTeamsRouter({ teams, teamUsers, exApps, histories, idp, apiKeys, endpointPolicy }));
 
   // teamUsers リソース群（最後の管理者保護）。
   router.use(createTeamUsersRouter({ teams, teamUsers, idp }));

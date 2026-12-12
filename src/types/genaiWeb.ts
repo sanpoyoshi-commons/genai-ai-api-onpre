@@ -120,6 +120,16 @@ export interface StreamingChunk {
   trace?: string;
   stopReason?: string;
   sessionId?: string;
+  /** この回の使用量（ストリームの最後の行に `{"text":"","usage":{…}}` で付ける。-onpre 追加）。 */
+  usage?: {
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    latencyMs: number;
+    estimatedCostUsd: number;
+    /** 予算の 75% 以上の時だけ付く。ratio は 1 を超えてよい。 */
+    budgetWarning?: { scope: 'daily' | 'monthly'; ratio: number };
+  };
 }
 
 /** generateImage（POST /image/generate）入力。params は画像生成バックエンドへ素通しするため広めの型。 */
@@ -175,6 +185,11 @@ export interface InvokeExAppHistory {
   sessionId?: string;
   /** ファイル形式の出力（退避済み・getArtifactFile に s3Url を渡してダウンロード）。無い場合は省略。 */
   artifacts?: ExAppArtifactRef[];
+  /**
+   * 一覧で、ストレージへ退避した大きな inputs を読まずに省いた行だけ true（inputs は空のオブジェクト）。
+   * 入力が要るときは getInvokeExAppHistory でその行を取得する。無い場合は省略。
+   */
+  inputsOffloaded?: boolean;
 }
 
 export interface ListInvokeExAppHistoriesResponse {

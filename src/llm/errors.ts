@@ -10,6 +10,7 @@ export type LLMErrorCode =
   | 'RATE_LIMIT' // レート制限
   | 'QUOTA_EXCEEDED' // クォータ超過
   | 'TIMEOUT' // タイムアウト
+  | 'ABORTED' // 呼び出し側が中断した（利用者の切断等。再試行しない）
   | 'INVALID_REQUEST' // バリデーションエラー（不正なメッセージ構造・トークン数超過等）
   | 'CONTENT_FILTERED' // モデル側のコンテンツフィルタ発動
   | 'MODEL_NOT_FOUND' // 指定モデルが存在しない／経路で未対応

@@ -11,7 +11,7 @@ import type { EmbeddingClient } from '../../src/lib/llm/embeddingClient.js';
 import type { LlmClient, LlmGenerateInput } from '../../src/lib/llm/llmClient.js';
 import type { RagConfig } from '../../src/lib/rag/config.js';
 import { RagService } from '../../src/lib/rag/ragService.js';
-import type { FileStorage } from '../../src/lib/storage/fileStorage.js';
+import { type FileStorage, ObjectTooLargeError } from '../../src/lib/storage/fileStorage.js';
 import { requestContext } from '../../src/middleware/requestContext.js';
 import { createRagRouter } from '../../src/routes/rag/index.js';
 import { ingestMeasurement } from '../../src/routes/rag/knowledgeDocuments.js';
@@ -276,10 +276,17 @@ class FakeStorage implements FileStorage {
   async presignDownload(bucket: string, key: string): Promise<string> {
     return `https://storage.test/${bucket}/${key}?signed=1`;
   }
-  async getObject(_bucket: string, key: string): Promise<Uint8Array> {
+  getMaxBytes: number[] = [];
+
+  async getObject(_bucket: string, key: string, maxBytes: number): Promise<Uint8Array> {
+    this.getMaxBytes.push(maxBytes);
     const found = this.objects.get(key);
     if (!found) {
       throw new Error('NoSuchKey');
+    }
+    // 実装と同じく、上限を超えるものは中身を返さずに断る。
+    if (found.byteLength > maxBytes) {
+      throw new ObjectTooLargeError(maxBytes);
     }
     return found;
   }
@@ -566,6 +573,21 @@ test('ingest: チャンク数の上限を超えたら断り、文書も原本も
   assert.equal(store.documents.length, 0);
   assert.equal(store.chunks.length, 0);
   // 断ったときは原本も消す（置き場に迷子を残さない）。
+  assert.equal(storage.objects.has(key), false);
+});
+
+test('ingest: 原本が大きさの上限を超えたら本体を読まずに断り、文書も原本も作らない', async () => {
+  const id = await makeCollection('u1', 'テストA');
+  Object.assign(limits, { maxBytes: 8 });
+  const key = 'u1/44444444-4444-4444-4444-444444444444/big.txt';
+  storage.objects.set(key, new Uint8Array(Buffer.from('0123456789', 'utf8')));
+
+  const res = await post(`/rag/collections/${id}/documents`, { bronzeKey: key });
+  assert.equal(res.status, 400);
+  assert.match(((await res.json()) as { error: string }).error, /大きすぎます（上限 8 バイト）/);
+  // 投入の上限（KNOWLEDGE_MAX_BYTES）を読み出しの上限として渡している。
+  assert.deepEqual(storage.getMaxBytes.slice(-1), [8]);
+  assert.equal(store.documents.length, 0);
   assert.equal(storage.objects.has(key), false);
 });
 
@@ -890,6 +912,25 @@ test('ingest（互換）: 文書を取り込み documentId と chunkCount を返
 test('ingest（互換）: text 欠落は 400', async () => {
   const res = await post('/rag/documents', { title: 't' });
   assert.equal(res.status, 400);
+});
+
+test('ingest（互換）: 文字数の上限を超えたら切り詰めずに断り、文書もナレッジ集も作らない', async () => {
+  Object.assign(limits, { maxChars: 10 });
+  const res = await post('/rag/documents', { title: 't', text: 'あ'.repeat(11) });
+  assert.equal(res.status, 400);
+  assert.match(((await res.json()) as { error: string }).error, /文字数/);
+  assert.equal(store.documents.length, 0);
+  assert.equal(store.collections.length, 0);
+});
+
+test('ingest（互換）: チャンク数の上限を超えたら断り、文書を作らない', async () => {
+  Object.assign(limits, { maxChunks: 2 });
+  // 見出しごとに 1 チャンク＝3 チャンクになる本文。
+  const res = await post('/rag/documents', { title: 't', text: '# A\nあ\n# B\nい\n# C\nう' });
+  assert.equal(res.status, 400);
+  assert.match(((await res.json()) as { error: string }).error, /チャンク/);
+  assert.equal(store.documents.length, 0);
+  assert.equal(store.chunks.length, 0);
 });
 
 test('query: retrieve-and-generate＝{outputs, usageMetadata} を返し参照を連結', async () => {

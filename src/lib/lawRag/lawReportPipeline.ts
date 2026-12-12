@@ -84,6 +84,12 @@ export const FALLBACK_MIN_SCORE = 0.5;
  */
 export const PRERANK_TOP_K = 30;
 
+/**
+ * 問いに書かれた「第N条」から全文を取りに行く条の数の上限。条番号は重複を除いてから、問いに現れた順に
+ * この数までを採る。上限が無いと、問いの長さに比例して DB へ渡す IN の一覧が伸びる。
+ */
+export const MENTIONED_ARTICLES_MAX = 20;
+
 /** 法令名を特定できなかったときのエラー文（移植元の空時エラー踏襲）。 */
 export const ERR_NO_LAW =
   'クエリから関連する法令を特定できませんでした。より具体的な法令名（例：民法、刑法、労働基準法など）を含めてクエリを再構成してください。';
@@ -178,7 +184,9 @@ export class LawReportPipeline {
     articles: ArticleWithSummary[],
     includeFuture: boolean,
   ): Promise<FullArticle[]> {
-    const nums = [...(query ?? '').matchAll(ARTICLE_NUM_PATTERN)].map((m) => m[1]!);
+    const nums = dedupeStrings(
+      [...(query ?? '').matchAll(ARTICLE_NUM_PATTERN)].map((m) => m[1]!),
+    ).slice(0, MENTIONED_ARTICLES_MAX);
     if (nums.length === 0) {
       return [];
     }

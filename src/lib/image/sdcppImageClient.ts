@@ -25,6 +25,6 @@ export class SdcppImageClient implements ImageClient {
 
   generateImage(input: ImageGenerateInput): Promise<string> {
     const request = mapToImageGenRequest(input.model, input.params);
-    return this.get().generate(request);
+    return this.get().generate(request, { signal: input.signal });
   }
 }
